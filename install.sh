@@ -48,6 +48,15 @@ EOF
     chmod +x "$SHORTCUT"
 fi
 
+# Plasma session restore would reopen Konsole as an empty window next to the restored one
+if command -v kwriteconfig6 >/dev/null; then
+    excl="$(kreadconfig6 --file ksmserverrc --group General --key excludeApps)"
+    for app in konsole org.kde.konsole; do
+        [[ ",$excl," == *",$app,"* ]] || excl="${excl:+$excl,}$app"
+    done
+    kwriteconfig6 --file ksmserverrc --group General --key excludeApps "$excl"
+fi
+
 systemctl --user daemon-reload
 systemctl --user enable --now konsole-tabs-save.timer
 echo "installed: $BIN"

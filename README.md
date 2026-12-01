@@ -42,6 +42,9 @@ Requirements: KDE Plasma, Konsole, `qdbus6` (or `qdbus`), Python 3, systemd user
 ./install.sh --uninstall
 ```
 
+The installer also adds Konsole to Plasma's session-restore exclusions (`excludeApps` in
+`ksmserverrc`); otherwise Plasma reopens Konsole at login as an extra empty window.
+
 The desktop launcher is only visible when the desktop uses the **Folder** layout
 (Desktop → Configure Desktop → Layout: Folder).
 
