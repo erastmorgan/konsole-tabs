@@ -1,0 +1,488 @@
+#!/usr/bin/env python3
+"""Snapshot and restore Konsole tabs running Claude Code / Codex sessions.
+
+  konsole-tabs save            take a snapshot (called by systemd timer every 30s)
+  konsole-tabs restore         restore the latest snapshot that has agent tabs
+  konsole-tabs restore --auto  login mode: latest snapshot from the PREVIOUS boot, once per boot
+  konsole-tabs restore --from FILE|N   restore a specific snapshot (N = index from `list`)
+  konsole-tabs restore --dry-run       print what would be done
+  konsole-tabs restore --notify        show a desktop notification with the result
+  konsole-tabs list            list stored snapshots (newest first)
+  konsole-tabs show [N]        print a snapshot
+  konsole-tabs hold N|FILE     pin a snapshot for the next restore and pause saving until then
+
+State: ~/.local/state/konsole-tabs/{current.json,snapshots/*.json,restore.log}
+"""
+import glob
+import json
+import os
+import re
+import shlex
+import sqlite3
+import subprocess
+import sys
+import time
+from datetime import datetime
+
+HOME = os.path.expanduser("~")
+STATE = os.path.join(os.environ.get("XDG_STATE_HOME", os.path.join(HOME, ".local/state")), "konsole-tabs")
+SNAPS = os.path.join(STATE, "snapshots")
+CURRENT = os.path.join(STATE, "current.json")
+RESTORE_LOCK = os.path.join(STATE, "restore.lock")
+HOLD = os.path.join(STATE, "hold")  # saving paused until the next restore
+LOG = os.path.join(STATE, "restore.log")
+KEEP = 300
+QDBUS = "qdbus6" if subprocess.run(["which", "qdbus6"], capture_output=True).returncode == 0 else "qdbus"
+UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+
+
+def log(msg):
+    os.makedirs(STATE, exist_ok=True)
+    line = f"{datetime.now():%Y-%m-%d %H:%M:%S} {msg}"
+    print(line, file=sys.stderr)
+    with open(LOG, "a") as f:
+        f.write(line + "\n")
+
+
+def q(*args, check=False):
+    r = subprocess.run([QDBUS, *map(str, args)], capture_output=True, text=True, timeout=10)
+    if check and r.returncode != 0:
+        raise RuntimeError(f"qdbus {args}: {r.stderr.strip()}")
+    return r.stdout.rstrip("\n") if r.returncode == 0 else None
+
+
+def boot_id():
+    with open("/proc/sys/kernel/random/boot_id") as f:
+        return f.read().strip()
+
+
+# ---------------------------------------------------------------- processes
+def cmdline(pid):
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            return [a.decode(errors="replace") for a in f.read().split(b"\0") if a]
+    except OSError:
+        return []
+
+
+def cwd_of(pid):
+    try:
+        return os.readlink(f"/proc/{pid}/cwd")
+    except OSError:
+        return None
+
+
+def children_map():
+    m = {}
+    for d in os.listdir("/proc"):
+        if not d.isdigit():
+            continue
+        try:
+            with open(f"/proc/{d}/stat") as f:
+                ppid = int(f.read().rsplit(")", 1)[1].split()[1])
+        except (OSError, IndexError, ValueError):
+            continue
+        m.setdefault(ppid, []).append(int(d))
+    return m
+
+
+def descendants(pid, cmap):
+    out, stack = [], [pid]
+    while stack:
+        p = stack.pop()
+        out.append(p)
+        stack.extend(cmap.get(p, []))
+    return out
+
+
+def is_claude(argv):
+    return bool(argv) and os.path.basename(argv[0]) == "claude"
+
+
+def is_codex(argv):
+    if not argv:
+        return False
+    if os.path.basename(argv[0]) == "codex":
+        return True
+    return os.path.basename(argv[0]) in ("node", "bun") and len(argv) > 1 and "codex" in os.path.basename(argv[1])
+
+
+def claude_session(pid, argv):
+    sid = None
+    try:
+        with open(os.path.join(HOME, ".claude/sessions", f"{pid}.json")) as f:
+            sid = json.load(f).get("sessionId")
+    except (OSError, ValueError):
+        pass
+    if not sid:
+        for i, a in enumerate(argv):
+            if a in ("--resume", "-r", "--session-id") and i + 1 < len(argv) and UUID_RE.fullmatch(argv[i + 1]):
+                sid = argv[i + 1]
+    # an untouched new session has no transcript yet and cannot be resumed
+    if sid and not glob.glob(os.path.join(HOME, ".claude/projects/*", f"{sid}.jsonl")):
+        return None
+    return sid
+
+
+def codex_child_threads():
+    try:
+        db = sqlite3.connect(f"file:{HOME}/.codex/state_5.sqlite?mode=ro", uri=True, timeout=2)
+        return {r[0] for r in db.execute("select child_thread_id from thread_spawn_edges")}
+    except sqlite3.Error:
+        return set()
+
+
+def codex_thread(pid, argv, cmap):
+    locks = []
+    for p in descendants(pid, cmap):
+        try:
+            fds = os.listdir(f"/proc/{p}/fd")
+        except OSError:
+            continue
+        for fd in fds:
+            try:
+                t = os.readlink(f"/proc/{p}/fd/{fd}")
+            except OSError:
+                continue
+            if "/.codex/thread-writer-locks/" in t:
+                m = UUID_RE.search(os.path.basename(t))
+                if m:
+                    locks.append(m.group(0))
+    if locks:
+        children = codex_child_threads()
+        roots = [t for t in dict.fromkeys(locks) if t not in children]
+        if roots:
+            return roots[0]
+    for i, a in enumerate(argv):
+        if a == "resume" and i + 1 < len(argv) and UUID_RE.fullmatch(argv[i + 1]):
+            return argv[i + 1]
+    return None
+
+
+def detect_agent(shell_pid, fg_pid, cmap):
+    """Return (kind, session_id, pid, argv) for the agent running in the tab, if any."""
+    if not fg_pid or fg_pid == shell_pid:
+        return None
+    for p in descendants(fg_pid, cmap):
+        argv = cmdline(p)
+        if is_claude(argv):
+            return ("claude", claude_session(p, argv), p, argv)
+        if is_codex(argv):
+            return ("codex", codex_thread(p, argv, cmap), p, argv)
+    return None
+
+
+# ---------------------------------------------------------------- snapshot
+def konsole_services():
+    out = q() or ""
+    svcs = [s.strip() for s in out.splitlines() if re.fullmatch(r"\s*org\.kde\.konsole(-\d+)?", s)]
+    return sorted(svcs, key=lambda s: int(s.rsplit("-", 1)[1]) if "-" in s else 0)
+
+
+def windows_of(svc):
+    out = q(svc) or ""
+    return sorted((p.strip() for p in out.splitlines() if re.fullmatch(r"\s*/Windows/\d+", p)),
+                  key=lambda p: int(p.rsplit("/", 1)[1]))
+
+
+def take_snapshot():
+    cmap = children_map()
+    windows = []
+    for svc in konsole_services():
+        for wpath in windows_of(svc):
+            sl = q(svc, wpath, "sessionList")
+            if not sl:
+                continue
+            current = q(svc, wpath, "currentSession")
+            tabs = []
+            for sid in sl.split():
+                sp = f"/Sessions/{sid}"
+                shell = int(q(svc, sp, "processId") or 0)
+                fg = int(q(svc, sp, "foregroundProcessId") or 0)
+                tab = {
+                    "title_local": q(svc, sp, "tabTitleFormat", 0),
+                    "title_remote": q(svc, sp, "tabTitleFormat", 1),
+                    "shown_title": q(svc, sp, "title", 1),
+                    "profile": q(svc, sp, "profile"),
+                    "cwd": cwd_of(shell) or HOME,
+                    "active": sid == current,
+                }
+                ag = detect_agent(shell, fg, cmap)
+                if ag:
+                    kind, sess, pid, argv = ag
+                    tab.update(kind=kind, session_id=sess, cwd=cwd_of(pid) or tab["cwd"], argv=argv)
+                else:
+                    tab["kind"] = "shell"
+                tabs.append(tab)
+            windows.append({"tabs": tabs})
+    return windows
+
+
+def normalized(windows):
+    # what matters for restore; ignores volatile fields
+    keys = ("title_local", "title_remote", "profile", "cwd", "active", "kind", "session_id")
+    return [[{k: t.get(k) for k in keys} for t in w["tabs"]] for w in windows]
+
+
+def agent_count(snap):
+    return sum(1 for w in snap["windows"] for t in w["tabs"] if t["kind"] != "shell" and t.get("session_id"))
+
+
+def cmd_save(_args):
+    if os.path.exists(RESTORE_LOCK) and time.time() - os.path.getmtime(RESTORE_LOCK) < 300:
+        return 0  # restore in progress — the half-built state must not become the latest snapshot
+    if os.path.exists(HOLD):
+        return 0  # a snapshot is pinned for the next restore
+    windows = take_snapshot()
+    if not windows:
+        return 0  # Konsole is not running (shutdown / crash) — keep the last good snapshot
+    os.makedirs(SNAPS, exist_ok=True)
+    snap = {"saved_at": datetime.now().isoformat(timespec="seconds"), "boot_id": boot_id(), "windows": windows}
+    try:
+        with open(CURRENT) as f:
+            prev = json.load(f)
+        if normalized(prev["windows"]) == normalized(windows) and prev.get("boot_id") == snap["boot_id"]:
+            return 0
+    except (OSError, ValueError, KeyError):
+        pass
+    path = os.path.join(SNAPS, datetime.now().strftime("%Y%m%d-%H%M%S") + ".json")
+    for target in (path, CURRENT):
+        tmp = target + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(snap, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, target)
+    for old in sorted(glob.glob(os.path.join(SNAPS, "*.json")))[:-KEEP]:
+        os.remove(old)
+    return 0
+
+
+# ---------------------------------------------------------------- restore
+def all_snapshots():
+    out = []
+    for p in sorted(glob.glob(os.path.join(SNAPS, "*.json")), reverse=True):
+        try:
+            with open(p) as f:
+                out.append((p, json.load(f)))
+        except (OSError, ValueError):
+            pass
+    return out
+
+
+def running_sessions():
+    """Session ids already open in a tab of a live Konsole window."""
+    return {t["session_id"] for w in take_snapshot() for t in w["tabs"] if t.get("session_id")}
+
+
+AGENT_ENV = re.compile(r"^(CLAUDECODE|CLAUDE_CODE_.*|CLAUDE_PID|CLAUDE_EFFORT|AI_AGENT|CODEX_SANDBOX.*|CODEX_THREAD_ID|CODEX_CI)$")
+
+
+def clean_env():
+    # never let an agent's own env (e.g. CLAUDE_CODE_CHILD_SESSION) leak into restored sessions
+    return {k: v for k, v in os.environ.items() if not AGENT_ENV.match(k)}
+
+
+def wait_codex_lock_free(thread_id, timeout=20):
+    lock = os.path.join(HOME, ".codex/thread-writer-locks", f"{thread_id}.lock")
+    for _ in range(timeout * 2):
+        if not os.path.exists(lock) or subprocess.run(["fuser", "-s", lock], capture_output=True).returncode != 0:
+            return
+        time.sleep(0.5)
+    log(f"codex thread {thread_id} is still locked by another process, resuming anyway")
+
+
+def tab_command(tab):
+    cd = f"cd -- {shlex.quote(tab['cwd'])}"
+    if tab["kind"] == "claude" and tab.get("session_id"):
+        return f"{cd} && claude --resume {tab['session_id']}"
+    if tab["kind"] == "codex" and tab.get("session_id"):
+        return f"{cd} && codex resume {tab['session_id']}"
+    return cd
+
+
+def all_windows():
+    return {(s, w) for s in konsole_services() for w in windows_of(s)}
+
+
+def open_window():
+    before = all_windows()
+    subprocess.Popen(["konsole"], start_new_session=True, env=clean_env(),
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    for _ in range(100):
+        time.sleep(0.2)
+        new = all_windows() - before
+        for svc, wpath in new:
+            sl = q(svc, wpath, "sessionList")
+            if sl:
+                return svc, wpath, sl.split()[0]
+    raise RuntimeError("new Konsole window did not appear on D-Bus")
+
+
+def restore_window(win, skip_ids, dry):
+    tabs = [t for t in win["tabs"] if not (t.get("session_id") and t["session_id"] in skip_ids)]
+    skipped = len(win["tabs"]) - len(tabs)
+    if skipped:
+        log(f"skipping {skipped} tab(s) whose session is already running")
+    if not tabs:
+        return 0
+    if dry:
+        for t in tabs:
+            print(f"  [{t.get('title_local')}] {t['kind']} {t.get('profile')}: {tab_command(t)}")
+        return len(tabs)
+    svc, wpath, first = open_window()
+    active = None
+    for i, t in enumerate(tabs):
+        if i == 0:
+            sid = first
+        else:
+            sid = q(svc, wpath, "newSession", t.get("profile") or "", t["cwd"], check=True)
+        sp = f"/Sessions/{sid}"
+        if t.get("title_local") is not None:
+            q(svc, sp, "setTabTitleFormat", 0, t["title_local"])
+        if t.get("title_remote") is not None:
+            q(svc, sp, "setTabTitleFormat", 1, t["title_remote"])
+        if t["kind"] == "codex" and t.get("session_id"):
+            wait_codex_lock_free(t["session_id"])
+        q(svc, sp, "runCommand", tab_command(t))
+        if t.get("active"):
+            active = sid
+        log(f"restored tab {i + 1} '{t.get('title_local')}' -> {tab_command(t)}")
+    if active:
+        q(svc, wpath, "setCurrentSession", active)
+    return len(tabs)
+
+
+def notify(msg):
+    subprocess.run(["notify-send", "-a", "konsole-tabs", "-i", "utilities-terminal", "Вкладки Konsole", msg],
+                   capture_output=True)
+
+
+def cmd_restore(args):
+    try:
+        return _restore(args)
+    except Exception as e:
+        log(f"restore failed: {e}")
+        if "--notify" in args:
+            notify(f"Ошибка восстановления: {e}")
+        return 1
+    finally:
+        if "--notify" in args and os.path.exists(LOG):
+            with open(LOG) as f:
+                last = f.read().splitlines()[-1:]
+            if last and "restore failed" not in last[0]:
+                notify(last[0].split(" ", 2)[-1])
+
+
+def _restore(args):
+    auto, dry = "--auto" in args, "--dry-run" in args
+    snaps = all_snapshots()
+    chosen = None
+    if "--from" in args:
+        ref = args[args.index("--from") + 1]
+        if ref.isdigit():
+            chosen = snaps[int(ref)] if int(ref) < len(snaps) else None
+        else:
+            with open(ref) as f:
+                chosen = (ref, json.load(f))
+    else:
+        bid = boot_id()
+        if auto and any(s.get("boot_id") == bid and agent_count(s) for _, s in snaps):
+            log("auto: agent tabs were already open during this boot — nothing to do")
+            return 0
+        for p, s in snaps:
+            if auto and s.get("boot_id") == bid:
+                continue  # auto mode: only what was open before this boot
+            if agent_count(s):
+                chosen = (p, s)
+                break
+    if not chosen:
+        log("nothing to restore")
+        return 0
+
+    marker = os.path.join(STATE, f"auto-restored-{boot_id()}")
+    if auto:
+        if os.path.exists(marker):
+            return 0
+        # give Plasma / D-Bus time to settle after login
+        for _ in range(60):
+            if subprocess.run([QDBUS], capture_output=True).returncode == 0:
+                break
+            time.sleep(1)
+        time.sleep(5)
+
+    path, snap = chosen
+    log(f"restoring {path} (saved {snap['saved_at']}, {agent_count(snap)} agent tabs)")
+    skip = running_sessions()
+    restored = [0, 0]
+    os.makedirs(STATE, exist_ok=True)
+    if not dry:
+        open(RESTORE_LOCK, "w").close()
+    try:
+        for win in snap["windows"]:
+            n = restore_window(win, skip, dry)
+            restored[0] += n
+            restored[1] += len(win["tabs"]) - n
+    finally:
+        if not dry:
+            os.remove(RESTORE_LOCK)
+    if not dry:
+        log(f"done: {restored[0]} tab(s) opened, {restored[1]} already running")
+    if not dry and os.path.exists(HOLD):
+        os.remove(HOLD)
+    if auto and not dry:
+        for old in glob.glob(os.path.join(STATE, "auto-restored-*")):
+            os.remove(old)
+        open(marker, "w").close()
+    return 0
+
+
+def cmd_hold(args):
+    """Pin a snapshot (index or file) as the newest one and pause saving until the next restore."""
+    snaps = all_snapshots()
+    ref = args[0] if args else "0"
+    path = snaps[int(ref)][0] if ref.isdigit() else ref
+    with open(path) as f:
+        snap = json.load(f)
+    snap["saved_at"] = datetime.now().isoformat(timespec="seconds")
+    snap["pinned_from"] = path
+    dst = os.path.join(SNAPS, datetime.now().strftime("%Y%m%d-%H%M%S") + ".json")
+    for target in (dst, CURRENT):
+        with open(target, "w") as f:
+            json.dump(snap, f, ensure_ascii=False, indent=1)
+    open(HOLD, "w").close()
+    print(f"pinned {path}; saving paused until the next restore")
+    return 0
+
+
+def cmd_list(_args):
+    bid = boot_id()
+    for i, (p, s) in enumerate(all_snapshots()):
+        tabs = sum(len(w["tabs"]) for w in s["windows"])
+        mark = "this boot" if s.get("boot_id") == bid else "prev boot"
+        titles = ", ".join(t.get("title_local") or "?" for w in s["windows"] for t in w["tabs"])
+        print(f"{i:3} {s['saved_at']} [{mark}] win={len(s['windows'])} tabs={tabs} agents={agent_count(s)}: {titles[:120]}")
+    return 0
+
+
+def cmd_show(args):
+    snaps = all_snapshots()
+    i = int(args[0]) if args else 0
+    p, s = snaps[i]
+    print(p, s["saved_at"])
+    for wi, w in enumerate(s["windows"]):
+        print(f"window {wi + 1}")
+        for ti, t in enumerate(w["tabs"]):
+            star = "*" if t.get("active") else " "
+            print(f" {star}{ti + 1:2} {t.get('title_local')!r:28} {t['kind']:6} {t.get('session_id') or '-':36} {t['cwd']}")
+    return 0
+
+
+def main():
+    cmds = {"save": cmd_save, "restore": cmd_restore, "list": cmd_list, "show": cmd_show, "hold": cmd_hold}
+    if len(sys.argv) < 2 or sys.argv[1] not in cmds:
+        print(__doc__)
+        return 2
+    return cmds[sys.argv[1]](sys.argv[2:])
+
+
+if __name__ == "__main__":
+    sys.exit(main())
