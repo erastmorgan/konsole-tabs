@@ -66,3 +66,7 @@ Restore log: `~/.local/state/konsole-tabs/restore.log`.
   original command line are not carried over.
 - Split views inside a tab are not preserved.
 - A brand-new Claude session with no messages has no transcript and is restored as a shell.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
