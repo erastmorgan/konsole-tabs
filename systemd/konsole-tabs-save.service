@@ -1,0 +1,7 @@
+[Unit]
+Description=Snapshot Konsole tabs with Claude/Codex sessions
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/konsole-tabs save
+Nice=10
