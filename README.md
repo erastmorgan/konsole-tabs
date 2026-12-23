@@ -14,8 +14,12 @@ The **current** session id is captured, not the one the agent was started with, 
 and `/resume` inside a tab are followed:
 
 - Claude Code — `~/.claude/sessions/<pid>.json`;
-- Codex — the `~/.codex/thread-writer-locks/<thread>.lock` held open by the Codex process
-  (sub-agent threads are filtered out via `state_5.sqlite`).
+- Codex — open threads are the held `~/.codex/thread-writer-locks/<thread>.lock` files (sub-agent
+  threads are filtered out via `state_5.sqlite`). Recent Codex versions run all threads in one shared
+  `codex app-server` daemon, so the lock does not say which tab a thread belongs to. The tab is matched
+  by the thread's recent prompts (`history.jsonl`) visible on its screen, then by the TUI's log records,
+  the previous match of the same process, the `resume <id>` argument, the start time and the directory.
+  Matches are kept in `~/.local/state/konsole-tabs/codex-tabs.json`.
 
 Plain shell tabs are restored as a shell in the same directory.
 
@@ -34,7 +38,7 @@ Plain shell tabs are restored as a shell in the same directory.
 ## Install
 
 Requirements: KDE Plasma, Konsole, `qdbus6` (or `qdbus`), Python 3, systemd user session,
-`fuser` (psmisc), `notify-send` (optional).
+`notify-send` (optional).
 
 ```sh
 ./install.sh                      # script, save timer, restore at login
@@ -67,6 +71,8 @@ Restore log: `~/.local/state/konsole-tabs/restore.log`.
 
 - Sessions are resumed as plain `claude --resume <id>` / `codex resume <id>`; other flags of the
   original command line are not carried over.
+- A Codex tab whose thread could not be determined (e.g. a new session without messages) is restored
+  as the `codex resume` session picker.
 - Split views inside a tab are not preserved.
 - A brand-new Claude session with no messages has no transcript and is restored as a shell.
 

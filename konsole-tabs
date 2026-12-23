@@ -30,6 +30,8 @@ SNAPS = os.path.join(STATE, "snapshots")
 CURRENT = os.path.join(STATE, "current.json")
 RESTORE_LOCK = os.path.join(STATE, "restore.lock")
 HOLD = os.path.join(STATE, "hold")  # saving paused until the next restore
+CODEX = os.environ.get("CODEX_HOME") or os.path.join(HOME, ".codex")
+CODEX_MAP = os.path.join(STATE, "codex-tabs.json")  # codex process -> thread, from earlier snapshots
 LOG = os.path.join(STATE, "restore.log")
 KEEP = 300
 QDBUS = "qdbus6" if subprocess.run(["which", "qdbus6"], capture_output=True).returncode == 0 else "qdbus"
@@ -124,51 +126,212 @@ def claude_session(pid, argv):
     return sid
 
 
-def codex_child_threads():
+# Codex >= 0.17x runs threads in a shared `codex app-server` daemon: the thread locks belong to the
+# daemon, not to the TUI in the tab, so a tab is matched to its thread by evidence (see codex_assign).
+def is_codex_server(argv):
+    return is_codex(argv) and "app-server" in argv
+
+
+def codex_db(name, sql, params=()):
     try:
-        db = sqlite3.connect(f"file:{HOME}/.codex/state_5.sqlite?mode=ro", uri=True, timeout=2)
-        return {r[0] for r in db.execute("select child_thread_id from thread_spawn_edges")}
-    except sqlite3.Error:
-        return set()
-
-
-def codex_thread(pid, argv, cmap):
-    locks = []
-    for p in descendants(pid, cmap):
+        db = sqlite3.connect(f"file:{CODEX}/{name}?mode=ro", uri=True, timeout=2)
         try:
-            fds = os.listdir(f"/proc/{p}/fd")
+            return db.execute(sql, params).fetchall()
+        finally:
+            db.close()
+    except sqlite3.Error:
+        return []
+
+
+def codex_locks():
+    """{thread_id: {pids holding its writer lock}} — the threads that are open right now."""
+    out = {}
+    for d in os.listdir("/proc"):
+        if not d.isdigit():
+            continue
+        try:
+            fds = os.listdir(f"/proc/{d}/fd")
         except OSError:
             continue
         for fd in fds:
             try:
-                t = os.readlink(f"/proc/{p}/fd/{fd}")
+                t = os.readlink(f"/proc/{d}/fd/{fd}")
             except OSError:
                 continue
-            if "/.codex/thread-writer-locks/" in t:
+            if "/thread-writer-locks/" in t:
                 m = UUID_RE.search(os.path.basename(t))
                 if m:
-                    locks.append(m.group(0))
+                    out.setdefault(m.group(0), set()).add(int(d))
+    return out
+
+
+def start_time(pid):
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            ticks = int(f.read().rsplit(")", 1)[1].split()[19])
+        with open("/proc/stat") as f:
+            btime = next(int(line.split()[1]) for line in f if line.startswith("btime"))
+        return btime + ticks / os.sysconf("SC_CLK_TCK")
+    except (OSError, ValueError, IndexError, StopIteration):
+        return 0
+
+
+def squash(text):
+    return re.sub(r"\W+", "", text)  # the TUI wraps and indents prompts
+
+
+def codex_prompts(thread_ids, last=15):
+    out = {t: [] for t in thread_ids}
+    try:
+        with open(os.path.join(CODEX, "history.jsonl"), errors="replace") as f:
+            for line in f:
+                m = UUID_RE.search(line[:80])
+                if m and m.group(0) in out:
+                    try:
+                        out[m.group(0)].append(squash(json.loads(line)["text"])[:80])
+                    except (ValueError, KeyError, TypeError):
+                        pass
+    except OSError:
+        pass
+    return {t: [p for p in ps[-last:] if len(p) >= 12] for t, ps in out.items()}
+
+
+def codex_assign(tabs, cmap):
+    """Match codex TUIs to threads. tabs: [{pid, argv, cwd, text()}] -> {pid: thread_id}.
+
+    Evidence, strongest first; a thread is given to one tab only:
+      1. the TUI itself holds the lock (Codex without the shared daemon);
+      2. the thread's recent prompts are visible in the tab;
+      3. the TUI logged this thread after the last known match;
+      4. the match from an earlier snapshot of the same process;
+      5. `codex resume <id>` on the command line;
+      6. the thread was created right after the TUI started, in the same directory;
+      7. one unmatched tab and one unmatched thread are left in a directory.
+    """
+    if not tabs:
+        return {}
+    locks = codex_locks()
+    info = {}
     if locks:
-        children = codex_child_threads()
-        roots = [t for t in dict.fromkeys(locks) if t not in children]
-        if roots:
-            return roots[0]
-    for i, a in enumerate(argv):
-        if a == "resume" and i + 1 < len(argv) and UUID_RE.fullmatch(argv[i + 1]):
-            return argv[i + 1]
+        marks = ",".join("?" * len(locks))
+        children = {r[0] for r in codex_db(
+            "state_5.sqlite", f"select child_thread_id from thread_spawn_edges where child_thread_id in ({marks})",
+            tuple(locks))}
+        info = {r[0]: r[1:] for r in codex_db(
+            "state_5.sqlite", f"select id, cwd, created_at from threads where id in ({marks})", tuple(locks))}
+        locks = {t: pids for t, pids in locks.items() if t not in children}
+    try:
+        with open(CODEX_MAP) as f:
+            known = json.load(f)
+    except (OSError, ValueError):
+        known = {}
+
+    found, sure = {}, set()
+    for t in tabs:
+        t["start"] = start_time(t["pid"])
+        t["key"] = f"{t['pid']}:{int(t['start'])}"
+
+    def give(pid, thread, certain=False):
+        if pid in found or thread in found.values():
+            return
+        found[pid] = thread
+        if certain:
+            sure.add(pid)
+
+    # 1. own lock
+    for t in tabs:
+        own = {p for p in descendants(t["pid"], cmap) if not is_codex_server(cmdline(p))}
+        for thread, pids in locks.items():
+            if pids & own:
+                give(t["pid"], thread, True)
+    # 2. prompts on the screen; the lowest one on the screen wins
+    prompts = codex_prompts(locks)
+    hits = []
+    for t in tabs:
+        if t["pid"] in found:
+            continue
+        text = squash(t["text"]())
+        ranked = sorted(((max(text.rfind(p) for p in ps), thread) for thread, ps in prompts.items() if ps),
+                        reverse=True)
+        if ranked and ranked[0][0] >= 0 and (len(ranked) == 1 or ranked[1][0] < ranked[0][0]):
+            hits.append((ranked[0][1], t["pid"]))
+    for thread, pid in hits:
+        if sum(1 for h in hits if h[0] == thread) == 1:
+            give(pid, thread, True)
+    # 3. the TUI's own log records
+    for t in tabs:
+        if t["pid"] in found or not locks:
+            continue
+        since = max(t["start"] - 2, known.get(t["key"], {}).get("at", 0))
+        rows = codex_db("logs_2.sqlite",
+                        f"select thread_id from logs where thread_id in ({','.join('?' * len(locks))}) "
+                        "and process_uuid like ? and target like 'codex_tui%' and ts > ? order by id desc limit 1",
+                        (*locks, f"pid:{t['pid']}:%", since))
+        if rows:
+            give(t["pid"], rows[0][0], True)
+    # 4. earlier snapshot
+    for t in tabs:
+        thread = known.get(t["key"], {}).get("thread")
+        if thread in locks:
+            give(t["pid"], thread)
+    # 5. command line
+    for t in tabs:
+        thread = resume_arg(t["argv"])
+        if thread and (thread in locks or not locks):
+            give(t["pid"], thread)
+    # 6. a new thread next to the start of the TUI
+    pairs = sorted((info[thread][1] - t["start"], t["pid"], thread) for t in tabs for thread in locks
+                   if thread in info and info[thread][0] == t["cwd"] and -2 <= info[thread][1] - t["start"] <= 60)
+    for _, pid, thread in pairs:
+        give(pid, thread)
+    # 7. the only pair left in a directory
+    for cwd in {t["cwd"] for t in tabs}:
+        left_tabs = [t for t in tabs if t["cwd"] == cwd and t["pid"] not in found]
+        left = [th for th in locks if th not in found.values() and th in info and info[th][0] == cwd]
+        if len(left_tabs) == 1 and len(left) == 1:
+            give(left_tabs[0]["pid"], left[0])
+    # the daemon may be restarting and hold no locks for a moment — keep what is known
+    for t in tabs:
+        thread = known.get(t["key"], {}).get("thread")
+        if thread:
+            give(t["pid"], thread)
+
+    new = {}
+    for t in tabs:
+        if t["pid"] in found:
+            old = known.get(t["key"], {})
+            same = old.get("thread") == found[t["pid"]]
+            at = int(time.time()) if t["pid"] in sure or not same else old.get("at", 0)
+            new[t["key"]] = {"thread": found[t["pid"]], "at": at}
+    if new != known:
+        os.makedirs(STATE, exist_ok=True)
+        tmp = f"{CODEX_MAP}.{os.getpid()}.tmp"
+        with open(tmp, "w") as f:
+            json.dump(new, f, indent=1)
+        os.replace(tmp, CODEX_MAP)
+    return found
+
+
+def resume_arg(argv):
+    if "resume" in argv:
+        for a in argv[argv.index("resume") + 1:]:
+            if UUID_RE.fullmatch(a):
+                return a
     return None
 
 
 def detect_agent(shell_pid, fg_pid, cmap):
-    """Return (kind, session_id, pid, argv) for the agent running in the tab, if any."""
+    """Return (kind, session_id, pid, argv) for the agent running in the tab, if any.
+
+    The session id of codex is filled in later: codex_assign needs all tabs at once."""
     if not fg_pid or fg_pid == shell_pid:
         return None
     for p in descendants(fg_pid, cmap):
         argv = cmdline(p)
         if is_claude(argv):
             return ("claude", claude_session(p, argv), p, argv)
-        if is_codex(argv):
-            return ("codex", codex_thread(p, argv, cmap), p, argv)
+        if is_codex(argv) and not is_codex_server(argv):
+            return ("codex", None, p, argv)
     return None
 
 
@@ -188,6 +351,7 @@ def windows_of(svc):
 def take_snapshot():
     cmap = children_map()
     windows = []
+    codex = []
     for svc in konsole_services():
         for wpath in windows_of(svc):
             sl = q(svc, wpath, "sessionList")
@@ -211,10 +375,16 @@ def take_snapshot():
                 if ag:
                     kind, sess, pid, argv = ag
                     tab.update(kind=kind, session_id=sess, cwd=cwd_of(pid) or tab["cwd"], argv=argv)
+                    if kind == "codex":
+                        codex.append({"pid": pid, "argv": argv, "cwd": tab["cwd"], "tab": tab,
+                                      "text": lambda svc=svc, sp=sp: q(svc, sp, "getAllDisplayedText", "true") or ""})
                 else:
                     tab["kind"] = "shell"
                 tabs.append(tab)
             windows.append({"tabs": tabs})
+    threads = codex_assign(codex, cmap)
+    for c in codex:
+        c["tab"]["session_id"] = threads.get(c["pid"])
     return windows
 
 
@@ -282,9 +452,9 @@ def clean_env():
 
 
 def wait_codex_lock_free(thread_id, timeout=20):
-    lock = os.path.join(HOME, ".codex/thread-writer-locks", f"{thread_id}.lock")
     for _ in range(timeout * 2):
-        if not os.path.exists(lock) or subprocess.run(["fuser", "-s", lock], capture_output=True).returncode != 0:
+        # the shared app-server daemon serves several clients, its lock does not block a resume
+        if all(is_codex_server(cmdline(p)) for p in codex_locks().get(thread_id, ())):
             return
         time.sleep(0.5)
     log(f"codex thread {thread_id} is still locked by another process, resuming anyway")
@@ -296,6 +466,8 @@ def tab_command(tab):
         return f"{cd} && claude --resume {tab['session_id']}"
     if tab["kind"] == "codex" and tab.get("session_id"):
         return f"{cd} && codex resume {tab['session_id']}"
+    if tab["kind"] == "codex":
+        return f"{cd} && codex resume"  # thread unknown: the session picker is better than an empty shell
     return cd
 
 
