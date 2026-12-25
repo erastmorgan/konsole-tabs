@@ -1,0 +1,1101 @@
+#!/usr/bin/env python3
+"""Web page that shows and controls the Konsole windows of this desktop.
+
+  konsole-web [serve] [--listen ADDR] [--port N] [--allow-host NAME]   run the server (127.0.0.1:7690)
+              [--device NAME]            accept connections that arrive on this interface only
+              [--no-token]               let everyone who can reach the address in, without signing in
+  konsole-web url [the same options]                                   print the sign-in link
+  konsole-web reset-token                                              make old links and sign-ins invalid
+
+Whoever signs in can run any command as you. The server listens on this machine only; from another
+one use an SSH tunnel: ssh -L 7690:127.0.0.1:7690 HOST
+"""
+import base64
+import configparser
+import glob
+import hashlib
+import hmac
+import importlib.machinery
+import importlib.util
+import json
+import os
+import queue
+import re
+import secrets
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import termios
+import threading
+import time
+import fcntl
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
+
+import dbus
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+
+
+def load_tabs():
+    path = os.path.join(HERE, "konsole-tabs")
+    loader = importlib.machinery.SourceFileLoader("konsole_tabs", path)
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("konsole_tabs", loader))
+    keep, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+    loader.exec_module(mod)
+    sys.dont_write_bytecode = keep
+    return mod
+
+
+kt = load_tabs()
+DATA = os.environ.get("XDG_DATA_HOME") or os.path.join(kt.HOME, ".local/share")
+WEB = next((d for d in (os.path.join(HERE, "web"), os.path.join(DATA, "konsole-tabs/web")) if os.path.isdir(d)), None)
+TOKEN = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(kt.HOME, ".config"), "konsole-tabs/web-token")
+PORT = 7690
+POLL = 0.15            # text mirror refresh, seconds
+MAX_FRAME = 8 * 1024 * 1024
+TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
+         ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml"}
+
+
+SERVICE = r"org\.kde\.konsole(-\d+)?"   # without the pid when all windows share one process
+
+
+class UserError(Exception):
+    pass
+
+
+# ---------------------------------------------------------------- Konsole
+class Konsole:
+    """Thread-safe D-Bus access. Every Konsole process has its own connection, one call at a time, so a
+    process that hangs does not hold up the others."""
+
+    def __init__(self):
+        self.guard, self.lines = threading.Lock(), {}
+
+    def line(self, svc):
+        with self.guard:
+            return self.lines.setdefault(svc, {"lock": threading.RLock(), "bus": None, "pid": 0})
+
+    def forget(self, services):
+        with self.guard:
+            gone = [self.lines.pop(s) for s in list(self.lines) if s.startswith("org.kde.konsole") and s not in services]
+        for line in gone:
+            with line["lock"]:
+                if line["bus"]:
+                    line["bus"].close()
+                    line["bus"] = None
+
+    def call(self, svc, path, iface, method, *args):
+        threading.current_thread().beat = time.monotonic()   # for the watchdog: waiting for Konsole is not hanging
+        line = self.line(svc)
+        with line["lock"]:
+            try:
+                if line["bus"] is None:
+                    line["bus"] = dbus.SessionBus(private=True)
+                    line["bus"].set_exit_on_disconnect(False)
+                if re.fullmatch(SERVICE, svc):
+                    if not line["pid"] or kt.state_of(line["pid"])[0] in ("", "Z"):   # a single instance keeps its name
+                        line["pid"] = int(line["bus"].get_object("org.freedesktop.DBus", "/org/freedesktop/DBus", introspect=False)
+                                          .GetConnectionUnixProcessID(svc, dbus_interface="org.freedesktop.DBus"))
+                    kt.settled(line["pid"])
+                obj = line["bus"].get_object(svc, path, introspect=False)
+                return obj.get_dbus_method(method, iface)(*args, timeout=3)
+            except dbus.DBusException as e:
+                if "Disconnected" in (e.get_dbus_name() or ""):
+                    line["bus"] = None
+                raise
+
+    def win(self, svc, wid, method, *args):
+        return self.call(svc, f"/Windows/{int(wid)}", "org.kde.konsole.Window", method, *args)
+
+    def ses(self, svc, sid, method, *args):
+        return self.call(svc, f"/Sessions/{int(sid)}", "org.kde.konsole.Session", method, *args)
+
+    def services(self):
+        names = self.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "ListNames")
+        found = [str(n) for n in names if re.fullmatch(SERVICE, n)]
+        return sorted(found, key=lambda n: int(n.rsplit("-", 1)[1]) if "-" in n else 0)
+
+    def tabs(self, svc):
+        """Processes of all tabs of a Konsole process."""
+        line = self.line(svc)
+        with line["lock"]:
+            return kt.settled(line["pid"]) if line["pid"] else set()
+
+    def windows(self, svc):
+        xml = str(self.call(svc, "/Windows", "org.freedesktop.DBus.Introspectable", "Introspect"))
+        return sorted(int(n) for n in re.findall(r'<node name="(\d+)"', xml))
+
+
+K = Konsole()
+
+
+def parse_layout(text):
+    """'(1)[1|(2){3|4}]' -> {"dir": "row", "items": [1, {"dir": "column", "items": [3, 4]}]} (view ids)"""
+    pos = 0
+
+    def node():
+        nonlocal pos
+        m = re.compile(r"\((\d+)\)([\[{])").match(text, pos)
+        if not m:
+            m = re.compile(r"\d+").match(text, pos)
+            if not m:
+                raise ValueError(text)
+            pos = m.end()
+            return int(m.group())
+        pos = m.end()
+        items = []
+        while text[pos] not in "]}":
+            if text[pos] == "|":
+                pos += 1
+            items.append(node())
+        pos += 1
+        return {"id": int(m.group(1)), "dir": "row" if m.group(2) == "[" else "column", "items": items}
+
+    return node()
+
+
+def leaves(node):
+    return [x for i in node["items"] for x in leaves(i)] if isinstance(node, dict) else [node]
+
+
+def to_sessions(node, names):
+    if isinstance(node, dict):
+        return {"dir": node["dir"], "items": [to_sessions(i, names) for i in node["items"]]}
+    return names[node]
+
+
+def layout_of(svc, wid):
+    """(session ids, layout of the tabs in view ids, {view id: session id})"""
+    ids = [int(s) for s in K.win(svc, wid, "sessionList")]
+    layout = [parse_layout(str(t)) for t in K.win(svc, wid, "viewHierarchy")]
+    # Konsole does not tell which view shows which session. A view is created together with its session
+    # and a new number is always above the existing ones, so both sets have the same order.
+    names = dict(zip(sorted(v for t in layout for v in leaves(t)), sorted(ids)))
+    at = 0
+    for t in layout:   # sessionList goes tab by tab, which is a check of the above
+        views = leaves(t)
+        if {names.get(v) for v in views} != set(ids[at:at + len(views)]):
+            return ids, None, {}
+        at += len(views)
+    return ids, layout, names
+
+
+def agent_in(shell, fg, cmap):
+    if not fg or fg == shell:
+        return None
+    for p in kt.descendants(fg, cmap):
+        argv = kt.cmdline(p)
+        if kt.is_claude(argv):
+            return "claude"
+        if kt.is_codex(argv) and not kt.is_codex_server(argv):
+            return "codex"
+    return None
+
+
+def comm(pid):
+    try:
+        with open(f"/proc/{pid}/comm") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+SEEN, HUNG = {}, {}   # service -> its last windows; service -> when to ask it again
+CACHE = {}            # service -> what is asked again only after a change, see read_service
+
+
+def read_state():
+    cmap, windows, services = kt.children_map(), [], K.services()
+    K.forget(services)
+    for known in (SEEN, HUNG, CACHE):
+        for svc in set(known) - set(services):
+            known.pop(svc, None)
+    for svc in services:
+        lock = K.line(svc)["lock"]
+        # not while a tab is being closed there: the other windows must not wait for it
+        if HUNG.get(svc, 0) < time.monotonic() and lock.acquire(timeout=0.3):
+            try:
+                SEEN[svc] = read_service(svc, cmap)
+                HUNG.pop(svc, None)
+            except (dbus.DBusException, ValueError) as e:
+                CACHE.pop(svc, None)
+                if "NoReply" not in str(getattr(e, "get_dbus_name", str)()):
+                    SEEN.pop(svc, None)  # closing
+                    continue
+                HUNG[svc] = time.monotonic() + 5
+            finally:
+                lock.release()
+        windows += [{**w, "hung": svc in HUNG} for w in SEEN.get(svc, [])]
+    return {"windows": windows}
+
+
+def read_service(svc, cmap):
+    """Every question is a risk while a tab is closing (see konsole-tabs: settled), so the lists are read
+    only when a tab has appeared, ended or moved, and the settings of the tabs every 10 seconds."""
+    c = CACHE.setdefault(svc, {"seen": None, "windows": {}, "slow": {}, "at": 0})
+    tabs = K.tabs(svc)
+    wids = c["windows"] if c["seen"] and c["seen"][0] == tabs else K.windows(svc)
+    trees = {wid: [str(t) for t in K.win(svc, wid, "viewHierarchy")] for wid in wids}
+    if c["seen"] != (tabs, trees):
+        c["windows"] = {wid: layout_of(svc, wid) for wid in K.windows(svc)}
+        c["at"] = 0
+    if time.monotonic() - c["at"] > 10:
+        c["at"] = time.monotonic()
+        c["slow"] = {sid: {
+            "pid": int(K.ses(svc, sid, "processId")),   # session numbers are used again after a tab is closed
+            "profile": str(K.ses(svc, sid, "profile")),
+            "activity": bool(K.ses(svc, sid, "isMonitorActivity")),
+            "silence": bool(K.ses(svc, sid, "isMonitorSilence")),
+        } for ids, _, _ in c["windows"].values() for sid in ids}
+        c["profiles"] = {wid: ([str(p) for p in K.win(svc, wid, "profileList")], str(K.win(svc, wid, "defaultProfile")))
+                         for wid in c["windows"]}
+    c["seen"] = (tabs, trees)
+    return [read_window(svc, wid, cmap, c) for wid in sorted(c["windows"])]
+
+
+def read_window(svc, wid, cmap, cache):
+    ids, layout, names = cache["windows"][wid]
+    if layout is not None:
+        tabs = [to_sessions(t, names) for t in layout]
+    else:
+        tabs = [{"dir": "row", "items": [i]} for i in ids]
+    sessions = {}
+    for sid in ids:
+        slow = cache["slow"][sid]
+        shell = slow["pid"]
+        inner, inner_fg, relay = kt.tab_pids(shell, kt.state_of(shell)[2], cmap)
+        name, form = str(K.ses(svc, sid, "title", dbus.Int32(1))), str(K.ses(svc, sid, "tabTitleFormat", dbus.Int32(0)))
+        if form and "%" not in form:
+            name = form   # Konsole itself updates the title only when something happens in the tab
+        sessions[sid] = {
+            **slow,
+            "title": name or f"#{sid}",
+            "format": form,
+            "cwd": kt.cwd_of(inner_fg) or kt.cwd_of(inner) or "",
+            "program": comm(inner_fg), "busy": inner_fg != inner,
+            "agent": agent_in(inner, inner_fg, cmap), "live": bool(relay),
+        }
+    profiles, default = cache["profiles"][wid]
+    return {"svc": svc, "id": wid, "tabs": tabs, "sessions": sessions,
+            "current": int(K.win(svc, wid, "currentSession")), "profiles": profiles, "defaultProfile": default}
+
+
+def appearance():
+    """Colours and font of the default Konsole profile."""
+    dirs = [os.path.join(DATA, "konsole"), "/usr/local/share/konsole", "/usr/share/konsole"]
+
+    def ini(path):
+        cp = configparser.RawConfigParser(strict=False)
+        cp.optionxform = str
+        try:
+            cp.read(path)
+        except (configparser.Error, UnicodeDecodeError):
+            pass
+        return cp
+
+    def find(name):
+        return next((p for p in (os.path.join(d, name) for d in dirs) if os.path.exists(p)), None)
+
+    rc = ini(os.path.join(os.path.dirname(os.path.dirname(TOKEN)), "konsolerc"))
+    name = rc.get("Desktop Entry", "DefaultProfile", fallback="")
+    path = find(name) if name else next(iter(sorted(p for d in dirs for p in glob.glob(d + "/*.profile"))), None)
+    prof = ini(path) if path else ini(os.devnull)
+    font = prof.get("Appearance", "Font", fallback="monospace,11").split(",")
+    scheme = find(prof.get("Appearance", "ColorScheme", fallback="Breeze") + ".colorscheme")
+    theme = {}
+    if scheme:
+        cp = ini(scheme)
+
+        def colour(section):
+            try:
+                return "#%02x%02x%02x" % tuple(int(x) for x in cp.get(section, "Color").split(",")[:3])
+            except (configparser.Error, ValueError, TypeError):
+                return None
+
+        names = ["black", "red", "green", "yellow", "blue", "magenta", "cyan", "white"]
+        theme = {"background": colour("Background"), "foreground": colour("Foreground")}
+        for i, n in enumerate(names):
+            theme[n] = colour(f"Color{i}")
+            theme["bright" + n.capitalize()] = colour(f"Color{i}Intense")
+    try:
+        size = float(font[1])
+    except (IndexError, ValueError):
+        size = 11
+    return {"font": font[0], "size": round(size * 96 / 72), "theme": {k: v for k, v in theme.items() if v}}
+
+
+# ---------------------------------------------------------------- actions of the page
+def need_session(svc, sid):
+    if not re.fullmatch(SERVICE, str(svc)):
+        raise UserError("неизвестное окно")
+    return str(svc), int(sid)
+
+
+def target(a):
+    """A tab by its number and process: the number alone may belong to a newer tab already."""
+    svc, sid = need_session(a["svc"], a["sid"])
+    if int(K.ses(svc, sid, "processId")) != a["pid"]:
+        raise UserError("вкладка уже закрыта")
+    return svc, sid
+
+
+def go_live(svc, sid, cwd=None):
+    prog = kt.live_program()
+    if prog and kt.runs_shell(int(K.ses(svc, sid, "processId"))):
+        K.ses(svc, sid, "runCommand", kt.tab_command({"kind": "shell", "cwd": cwd or kt.HOME}, live=True))
+
+
+def folder(path):
+    path = os.path.expanduser(path or "~")
+    if not os.path.isdir(path):
+        raise UserError(f"нет такого каталога: {path}")
+    return path
+
+
+def act_new_window(a):
+    cwd = folder(a.get("cwd"))
+    svc, wpath, sid = kt.open_window(cwd)
+    go_live(svc, sid, cwd)
+    return {"svc": svc, "win": int(wpath.rsplit("/", 1)[1]), "sid": int(sid)}
+
+
+def act_new_tab(a):
+    svc, wid = need_session(a["svc"], a["win"])
+    cwd = folder(a.get("cwd"))
+    profile = a.get("profile") or str(K.win(svc, wid, "defaultProfile"))
+    sid = int(K.win(svc, wid, "newSession", profile, cwd))
+    go_live(svc, sid, cwd)
+    return {"svc": svc, "win": wid, "sid": sid}
+
+
+def act_split(a):
+    svc, sid = target(a)
+    wid = int(a["win"])
+    with K.line(svc)["lock"]:   # two at once would take each other's new tab
+        before = {int(s) for s in K.win(svc, wid, "sessionList")}
+        view = next((v for v, s in layout_of(svc, wid)[2].items() if s == sid), None)
+        if view is None or not K.win(svc, wid, "createSplit", dbus.Int32(view), dbus.Boolean(bool(a.get("side")))):
+            raise UserError("Konsole не смог разделить эту вкладку")
+        new = [int(s) for s in K.win(svc, wid, "sessionList") if int(s) not in before]
+        if new:
+            go_live(svc, new[0], kt.cwd_of(a["pid"]))
+    return {"svc": svc, "win": wid, "sid": new[0] if new else sid}
+
+
+def act_select(a):
+    svc, sid = target(a)
+    K.win(svc, a["win"], "setCurrentSession", dbus.Int32(sid))
+
+
+def act_rename(a):
+    svc, sid = target(a)
+    title = str(a["title"]).strip()[:200]
+    if not title:
+        raise UserError("название не может быть пустым")
+    for context in (0, 1):
+        K.ses(svc, sid, "setTabTitleFormat", dbus.Int32(context), title)
+
+
+def act_move(a):
+    svc, sid = target(a)
+    with K.line(svc)["lock"]:
+        current = int(K.win(svc, a["win"], "currentSession"))
+        K.win(svc, a["win"], "setCurrentSession", dbus.Int32(sid))
+        K.win(svc, a["win"], "moveSessionLeft" if a["step"] < 0 else "moveSessionRight")
+        K.win(svc, a["win"], "setCurrentSession", dbus.Int32(current))
+
+
+def act_profile(a):
+    svc, sid = target(a)
+    K.ses(svc, sid, "setProfile", str(a["profile"]))
+
+
+def act_monitor(a):
+    svc, sid = target(a)
+    method = {"activity": "setMonitorActivity", "silence": "setMonitorSilence"}[a["what"]]
+    K.ses(svc, sid, method, dbus.Boolean(bool(a["on"])))
+
+
+def live_once(path, kind, data=b""):
+    """One frame to a relay; waits until it was read, an early close would lose it."""
+    with socket.socket(socket.AF_UNIX) as s:
+        s.settimeout(3)
+        s.connect(path)
+        s.sendall(live_frame(kind, data))
+        s.shutdown(socket.SHUT_WR)
+        while s.recv(1 << 20):
+            pass
+
+
+def ask_to_close(svc, sid, shell):
+    path = kt.live_socket(shell)
+    if path:
+        return live_once(path, b"X")
+    argv, fg = kt.cmdline(shell), kt.state_of(shell)[2]
+    if any(os.path.basename(a) == "konsole-live" for a in argv[:4]):
+        return   # just starting: a signal would kill it, and Konsole keeps such a tab. The next attempt finds the socket
+    if not argv or os.path.basename(argv[0]).lstrip("-") not in ("bash", "sh", "dash", "fish", "ksh", "tcsh") \
+            or any(not a.startswith("-") or a == "-c" for a in argv[1:]):
+        os.kill(shell, signal.SIGHUP)  # zsh, or a program instead of a shell: typing "exit" to it makes no sense
+    elif fg > 1 and fg != shell:
+        os.kill(fg, signal.SIGHUP)
+    else:
+        # these shells die from the signal itself, and Konsole then keeps the tab as "crashed"
+        K.ses(svc, sid, "sendText", "\x15 exit 0\r")
+
+
+def close_sessions(svc, shells):
+    """Konsole is not asked anything while its tabs are going away, see konsole-tabs: settled."""
+    with K.line(svc)["lock"]:
+        there = K.tabs(svc)
+        stay = [sid for sid, shell in shells.items() if shell not in there]
+        shells = {sid: shell for sid, shell in shells.items() if shell in there}
+        end = time.monotonic() + 4
+        while shells and time.monotonic() < end:
+            for sid, shell in shells.items():
+                try:   # again for a shell whose program has just ended, or that warned about stopped jobs
+                    ask_to_close(svc, sid, shell)
+                except (OSError, dbus.DBusException):
+                    pass   # ending already
+            again = time.monotonic() + 1
+            while shells and time.monotonic() < again:
+                time.sleep(0.05)
+                shells = {sid: p for sid, p in shells.items() if kt.state_of(p)[0] not in ("", "Z")}
+    if stay:
+        raise UserError("программа вкладки уже завершилась, такую вкладку можно закрыть только в самом Konsole")
+    if shells:
+        names = ", ".join(sorted({comm(kt.state_of(p)[2]) or comm(p) for p in shells.values()}))
+        raise UserError(f"не завершилось: {names}, вкладка осталась открытой")
+
+
+def act_close(a):
+    svc, sid = target(a)
+    close_sessions(svc, {sid: a["pid"]})
+
+
+def act_close_window(a):
+    svc, wid = need_session(a["svc"], a["win"])
+    close_sessions(svc, {int(s): int(K.ses(svc, s, "processId")) for s in K.win(svc, wid, "sessionList")})
+
+
+def act_snapshots(_a):
+    bid = kt.boot_id()
+    return [{"file": os.path.basename(p), "saved": s["saved_at"], "thisBoot": s.get("boot_id") == bid,
+             "agents": kt.agent_count(s),
+             "windows": [[t.get("shown_title") or t.get("title_local") or "?" for t in w["tabs"]]
+                         for w in s["windows"]]} for p, s in kt.all_snapshots()[:100]]
+
+
+def act_restore(a):
+    args = [os.path.join(HERE, "konsole-tabs"), "restore"]
+    if a.get("file"):
+        path = os.path.join(kt.SNAPS, os.path.basename(str(a["file"])))
+        if not os.path.exists(path):
+            raise UserError("этого снимка больше нет")
+        args += ["--from", path]
+    if a.get("live"):
+        args.append("--live")
+    r = subprocess.run(args, capture_output=True, text=True)
+    last = re.sub(r"^\S+ \S+ ", "", (r.stderr.strip().splitlines() or [""])[-1])
+    m = re.match(r"done: (\d+) tab\(s\) opened, (\d+) already running(?:, (\d+) window)?", last)
+    if m:
+        text = f"Открыто вкладок: {m[1]}, уже были открыты: {m[2]}" + (f", не открылось окон: {m[3]}" if m[3] else "")
+    else:
+        text = {"nothing to restore": "Восстанавливать нечего", "another restore is running": "Восстановление уже идёт"}.get(last, last)
+    if r.returncode:
+        raise UserError(text)
+    return text
+
+
+ACTIONS = {n[4:]: f for n, f in list(globals().items()) if n.startswith("act_")}
+
+
+# ---------------------------------------------------------------- tab contents
+def live_frame(kind, data=b""):
+    return kind + struct.pack(">I", len(data)) + data
+
+
+def read_exact(sock, n):
+    buf = bytearray()
+    while len(buf) < n:
+        part = sock.recv(min(n - len(buf), 1 << 20))
+        if not part:
+            raise ConnectionError
+        buf += part
+    return bytes(buf)
+
+
+def explain(e):
+    if not isinstance(e, dbus.DBusException):
+        return e.strerror if isinstance(e, OSError) and e.strerror else str(e)
+    name = e.get_dbus_name() or ""
+    if "NoReply" in name:
+        return "Konsole не отвечает"
+    return "окно или вкладка уже закрыты" if "Unknown" in name or "NoOwner" in name else e.get_dbus_message()
+
+
+class LiveChannel:
+    """Exact byte stream of a tab that runs konsole-live."""
+
+    def __init__(self, page, ch, path):
+        self.page, self.ch = page, ch
+        self.sock = socket.socket(socket.AF_UNIX)
+        self.sock.connect(path)
+        # a program that reads nothing must not hold up the input of the other tabs for long
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDTIMEO, struct.pack("ll", 3, 0))
+        self.sock.sendall(live_frame(b"A"))
+        self.lock = threading.Lock()
+        threading.Thread(target=self.pump, daemon=True).start()
+
+    def pump(self):
+        try:
+            while True:
+                head = read_exact(self.sock, 5)
+                data = read_exact(self.sock, struct.unpack(">I", head[1:])[0])
+                if head[:1] == b"S":
+                    cols, rows = map(int, data.split())
+                    self.page.send({"t": "size", "ch": self.ch, "cols": cols, "rows": rows})
+                else:
+                    self.page.send({"t": "out", "ch": self.ch, "d": base64.b64encode(data).decode(),
+                                    "history": head[:1] == b"H"})
+        except (OSError, ConnectionError):
+            self.close()
+            self.page.send({"t": "end", "ch": self.ch})
+
+    def write(self, data):
+        with self.lock:
+            try:
+                self.sock.sendall(live_frame(b"I", data))
+            except OSError:
+                self.close()   # half a frame may have gone; the page connects again
+                raise UserError("программа во вкладке не читает ввод")
+
+    def close(self):
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        self.sock.close()
+
+
+class TextChannel:
+    """Visible text of an ordinary tab, polled over D-Bus: Konsole gives no colours and no cursor."""
+
+    def check(self):
+        if kt.state_of(self.shell)[0] in ("", "Z"):
+            raise dbus.DBusException("another tab has this number now", name="org.konsole.Unknown")
+
+    def __init__(self, page, ch, svc, sid):
+        self.page, self.ch, self.svc, self.sid = page, ch, svc, sid
+        self.stop, self.poke = False, threading.Event()
+        self.shell = int(K.ses(svc, sid, "processId"))
+        threading.Thread(target=self.pump, daemon=True).start()
+
+    def size(self):
+        try:
+            fd = os.open(os.readlink(f"/proc/{self.shell}/fd/0"), os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK)
+            try:
+                rows, cols, _, _ = struct.unpack("HHHH", fcntl.ioctl(fd, termios.TIOCGWINSZ, b"\0" * 8))
+            finally:
+                os.close(fd)
+            return (cols, rows) if cols and rows else (80, 24)
+        except OSError:
+            return (80, 24)
+
+    def pump(self):
+        size = lines = None
+        fails = 0
+        while not self.stop:
+            try:
+                self.check()
+                new = [str(x) for x in K.ses(self.svc, self.sid, "getAllDisplayedTextList", dbus.Boolean(False))]
+                fails = 0
+            except dbus.DBusException as e:
+                fails += 1
+                # busy (a dialog, heavy load) is not closed
+                if "Unknown" in (e.get_dbus_name() or "") or "ServiceUnknown" in str(e) or fails > 15:
+                    self.page.send({"t": "end", "ch": self.ch})
+                    return
+                time.sleep(1)
+                continue
+            now = self.size()
+            if now != size:
+                size = now
+                self.page.send({"t": "size", "ch": self.ch, "cols": size[0], "rows": size[1]})
+                lines = None
+            if new != lines:
+                lines = new
+                self.page.send({"t": "text", "ch": self.ch, "lines": [x.rstrip("\n") for x in new]})
+            self.poke.wait(POLL)
+            if self.poke.is_set():
+                self.poke.clear()
+                time.sleep(0.02)  # let the program echo the key
+
+    def write(self, data):
+        text = data.decode("utf-8", "replace").replace("\0", "")  # D-Bus strings cannot hold NUL
+        if text:
+            self.check()
+            if self.svc in HUNG:
+                raise UserError("Konsole не отвечает")   # at once: the input of the other tabs comes after this
+            K.ses(self.svc, self.sid, "sendText", text)
+            self.poke.set()
+
+    def close(self):
+        self.stop = True
+        self.poke.set()
+
+
+# ---------------------------------------------------------------- pages (WebSocket connections)
+class Page:
+    def __init__(self, sock, rfile):
+        self.sock, self.rfile = sock, rfile
+        self.out = queue.Queue(maxsize=300)
+        self.channels = {}
+        self.state = None   # sent last
+        self.dead = False
+        self.jobs = queue.Queue()
+
+    def send(self, msg):
+        if self.dead:
+            return
+        try:
+            self.out.put(self.pack(1, json.dumps(msg, ensure_ascii=False).encode("utf-8", "replace")), timeout=20)
+        except queue.Full:
+            self.kill()  # the browser went to sleep; it reconnects and gets the state anew
+
+    @staticmethod
+    def pack(op, data):
+        n = len(data)
+        head = bytes([0x80 | op]) + (bytes([n]) if n < 126 else b"\x7e" + struct.pack(">H", n) if n < 65536
+                                     else b"\x7f" + struct.pack(">Q", n))
+        return head + data
+
+    def kill(self):
+        self.dead = True
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    def writer(self):
+        pinged = 0
+        while not self.dead:
+            try:
+                data = self.out.get(timeout=5)
+            except queue.Empty:
+                data = b""
+            if time.monotonic() - pinged > 20:   # the answers also show that the browser is still there
+                pinged = time.monotonic()
+                data += self.pack(9, b"")
+            try:
+                self.sock.sendall(data)
+            except OSError:
+                self.kill()
+
+    def frames(self, limit=MAX_FRAME):
+        """Yields text messages."""
+        buf = b""
+        while True:
+            h = self.rfile.read(2)
+            if len(h) < 2 or not h[1] & 0x80:
+                return
+            op, n = h[0] & 15, h[1] & 127
+            if n == 126:
+                n = struct.unpack(">H", self.rfile.read(2))[0]
+            elif n == 127:
+                n = struct.unpack(">Q", self.rfile.read(8))[0]
+            if n + len(buf) > limit:
+                return
+            mask, data = self.rfile.read(4), self.rfile.read(n)
+            if len(mask) < 4 or len(data) < n:
+                return
+            if n:
+                key = (mask * (n // 4 + 1))[:n]
+                data = (int.from_bytes(data, "big") ^ int.from_bytes(key, "big")).to_bytes(n, "big")
+            if op == 8:
+                return
+            if op == 9:
+                self.out.put(self.pack(10, data))
+            elif op in (0, 1, 2):
+                buf += data
+                if h[0] & 0x80:
+                    yield buf
+                    buf = b""
+
+    def signed_in(self):
+        """The first message must be the key."""
+        self.sock.settimeout(10)
+        try:
+            first = json.loads(next(self.frames(4096)))
+            ok = hmac.compare_digest(str(first["key"]).encode(), page_key().encode())
+        except (StopIteration, OSError, ValueError, KeyError, TypeError, struct.error):
+            return False
+        self.sock.settimeout(60)   # the browser answers a ping every 20 s
+        ok = ok or not Handler.token_needed
+        if not ok:
+            self.sock.sendall(self.pack(1, b'{"t": "denied"}'))
+        return ok
+
+    def run(self):
+        if not self.signed_in():
+            return
+        self.key = page_key()
+        threading.Thread(target=self.writer, daemon=True).start()
+        threading.Thread(target=self.worker, daemon=True).start()
+        self.send({"t": "hello", "version": VERSION, "look": appearance(), "home": kt.HOME, "host": socket.gethostname(),
+                   "canLive": bool(kt.live_program())})
+        WATCH.add(self)
+        try:
+            for raw in self.frames():
+                self.handle(json.loads(raw))
+        except (OSError, ValueError, KeyError, TypeError, struct.error, UserError, dbus.DBusException):
+            pass
+        finally:
+            WATCH.remove(self)
+            self.kill()
+            self.jobs.put(None)
+            for c in list(self.channels.values()):
+                c.close()
+
+    def handle(self, m):
+        kind, ch = m["t"], m.get("ch")
+        if kind == "in":
+            c = self.channels.get(ch)
+            if c:
+                try:
+                    c.write(base64.b64decode(m["d"]))
+                except (OSError, ValueError, UserError, dbus.DBusException) as e:
+                    self.send({"t": "error", "text": f"ввод не доставлен: {explain(e)}"})
+        elif kind == "open":
+            old = self.channels.pop(ch, None)
+            if old:
+                old.close()
+            try:
+                svc, sid = need_session(m["svc"], m["sid"])
+                shell = int(K.ses(svc, sid, "processId"))
+                relay = kt.tab_pids(shell, kt.state_of(shell)[2], kt.children_map())[2]
+                self.channels[ch] = (LiveChannel(self, ch, kt.live_socket(relay)) if relay
+                                     else TextChannel(self, ch, svc, sid))
+            except (OSError, dbus.DBusException, UserError):
+                self.send({"t": "end", "ch": ch})
+        elif kind == "close":
+            c = self.channels.pop(ch, None)
+            if c:
+                c.close()
+        elif kind == "ping":
+            self.send({"t": "pong"})
+        elif kind == "cast":
+            self.cast(m)
+        elif kind == "do":
+            self.jobs.put(m)
+
+    def cast(self, m):
+        """Input for all tabs of a window."""
+        svc, wid = need_session(m["svc"], m["win"])
+        data = base64.b64decode(m["d"])
+        try:
+            tabs = [int(s) for s in K.win(svc, wid, "sessionList")]
+        except dbus.DBusException as e:
+            return self.send({"t": "error", "text": f"ввод не доставлен: {explain(e)}"})
+        for sid in tabs:
+            try:
+                path = kt.live_socket(int(K.ses(svc, sid, "processId")))
+                if path:
+                    live_once(path, b"I", data)
+                else:
+                    K.ses(svc, sid, "sendText", data.decode("utf-8", "replace").replace("\0", ""))
+            except (OSError, dbus.DBusException) as e:
+                self.send({"t": "error", "text": f"ввод не доставлен во вкладку {sid}: {explain(e)}"})
+
+    def worker(self):
+        # actions must not hold back typing, and the slow ones must not hold back the others
+        while (m := self.jobs.get()) is not None:
+            if m.get("a") in ("restore", "new_window", "close_window"):
+                threading.Thread(target=self.perform, args=(m,), daemon=True).start()
+            else:
+                self.perform(m)
+
+    def perform(self, m):
+        reply = {"t": "done", "id": m.get("id")}
+        try:
+            reply["ok"] = ACTIONS[m["a"]](m.get("args") or {})
+        except (UserError, RuntimeError, OSError, subprocess.SubprocessError, dbus.DBusException) as e:
+            reply["error"] = explain(e)
+        except Exception as e:   # the thread must live on for the next action
+            reply["error"] = f"неверный запрос: {e!r}"
+        self.send(reply)
+        for c in list(CACHE.values()):
+            c["at"] = 0
+        WATCH.now.set()
+
+
+class Watch(threading.Thread):
+    """Sends the list of windows and tabs to the pages when it changes. Idle while no page is open."""
+
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.beat = time.monotonic()
+        self.pages, self.lock, self.now = set(), threading.Lock(), threading.Event()
+
+    def add(self, page):
+        with self.lock:
+            self.pages.add(page)
+        self.now.set()
+
+    def remove(self, page):
+        with self.lock:
+            self.pages.discard(page)
+
+    def run(self):
+        while True:
+            self.beat = time.monotonic()
+            if not self.now.wait(1 if self.pages else 10) and not self.pages:
+                continue
+            self.now.clear()
+            try:
+                key = page_key()
+                with self.lock:
+                    pages = list(self.pages)
+                for p in pages:
+                    if p.key != key:   # reset-token
+                        p.kill()
+                state = read_state()
+            except Exception as e:  # the thread must survive anything
+                print(f"state: {e!r}", file=sys.stderr)
+                time.sleep(1)
+                continue
+            with self.lock:
+                pages = list(self.pages)
+            for p in pages:
+                if p.state != state:
+                    try:
+                        p.out.put_nowait(p.pack(1, json.dumps({"t": "state", **state}, ensure_ascii=False).encode("utf-8", "replace")))
+                        p.state = state
+                    except queue.Full:
+                        pass   # this page does not keep up, the others must not wait for it
+
+
+WATCH = Watch()
+
+
+def version_of_page():
+    h = hashlib.sha256()
+    for path in [os.path.realpath(__file__), *sorted(glob.glob((WEB or "") + "/**/*.*", recursive=True))]:
+        with open(path, "rb") as f:
+            h.update(f.read())
+    return h.hexdigest()[:16]
+
+
+VERSION = version_of_page()
+
+
+# ---------------------------------------------------------------- HTTP
+def read_token(fresh=False):
+    if not fresh:
+        try:
+            with open(TOKEN) as f:
+                if len(tok := f.read().strip()) >= 32:
+                    return tok
+        except OSError:
+            pass
+    os.makedirs(os.path.dirname(TOKEN), exist_ok=True)
+    tok, tmp = secrets.token_urlsafe(32), TOKEN + ".tmp"
+    if os.path.exists(tmp):
+        os.remove(tmp)
+    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
+        f.write(tok + "\n")
+    os.replace(tmp, TOKEN)
+    return tok
+
+
+def page_key():
+    """What a signed-in page keeps in localStorage. Not a cookie: those go to every port of the host, so
+    any other local web server would get it."""
+    return hashlib.sha256(b"konsole-web page " + read_token().encode()).hexdigest()
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version, sys_version = "konsole-web", ""
+    hosts = set()
+    token_needed = True
+    timeout = 60
+
+    def log_message(self, *_):
+        pass
+
+    def reply(self, code, body, ctype="text/plain; charset=utf-8", headers=()):
+        body = body.encode() if isinstance(body, str) else body
+        self.send_response(code)
+        for k, v in (("Content-Type", ctype), ("Content-Length", str(len(body))), ("Cache-Control", "no-cache"),
+                     ("X-Content-Type-Options", "nosniff"), ("X-Frame-Options", "DENY"),
+                     ("Referrer-Policy", "no-referrer"),
+                     ("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; "
+                      "img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'"), *headers):
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def good_host(self):
+        # a foreign name that resolves to this address would otherwise pass for the same site
+        host = urlsplit("//" + self.headers.get("Host", "")).hostname
+        return host in self.hosts
+
+    def do_GET(self):
+        if not self.good_host():
+            return self.reply(403, "This host name is not allowed, see --allow-host\n")
+        path = urlsplit(self.path).path
+        if path == "/ws":
+            return self.websocket()
+        if path == "/login":
+            return self.asset("login.html")
+        if path == "/":
+            return self.asset("index.html")
+        self.asset(path.lstrip("/"))
+
+    def do_POST(self):
+        size = int(self.headers.get("Content-Length") or 0)
+        if not self.good_host() or not self.same_origin() or self.path != "/login" or size > 1000:
+            self.close_connection = True
+            return self.reply(403, "forbidden\n")
+        tok = parse_qs(self.rfile.read(size).decode("utf-8", "replace")).get("token", [""])[0].strip()
+        if not hmac.compare_digest(tok.encode(), read_token().encode()):
+            time.sleep(1)
+            return self.reply(403, "wrong token\n")
+        self.reply(200, page_key())
+
+    def same_origin(self):
+        origin = self.headers.get("Origin")
+        return bool(origin) and urlsplit(origin).netloc == self.headers.get("Host")
+
+    def asset(self, name):
+        path = os.path.realpath(os.path.join(WEB, name))
+        ctype = TYPES.get(os.path.splitext(path)[1])
+        if not path.startswith(os.path.realpath(WEB) + os.sep) or not ctype or not os.path.isfile(path):
+            return self.reply(404, "not found\n")
+        with open(path, "rb") as f:
+            self.reply(200, f.read(), ctype)
+
+    def websocket(self):
+        self.close_connection = True
+        key = self.headers.get("Sec-WebSocket-Key")
+        if not key or not self.same_origin():
+            return self.reply(403, "forbidden\n")
+        accept = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest())
+        self.send_response(101)
+        for k, v in (("Upgrade", "websocket"), ("Connection", "Upgrade"), ("Sec-WebSocket-Accept", accept.decode())):
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.flush()
+        Page(self.connection, self.rfile).run()
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    device = None
+    beat = 0
+
+    def service_actions(self):   # called by serve_forever twice a second
+        self.beat = time.monotonic()
+
+    def server_bind(self):
+        self.socket.setsockopt(socket.IPPROTO_IP, 15, 1)   # IP_FREEBIND: a VPN address may appear later
+        if self.device:
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, self.device.encode())
+        super().server_bind()
+
+    def finish_request(self, request, client_address):
+        request.settimeout(60)
+        request.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        super().finish_request(request, client_address)
+
+    def handle_error(self, request, client_address):
+        if not isinstance(sys.exc_info()[1], OSError):
+            super().handle_error(request, client_address)
+
+
+def tell_systemd(server):
+    """Ready, and then a sign of life as long as connections are accepted and the windows are watched."""
+    path = os.environ.pop("NOTIFY_SOCKET", None)   # not for the programs started from here
+    every = int(os.environ.pop("WATCHDOG_USEC", None) or 0) / 1e6 / 4
+    os.environ.pop("WATCHDOG_PID", None)
+    if not path:
+        return
+
+    def say(text):
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
+            s.connect("\0" + path[1:] if path[0] == "@" else path)
+            s.sendall(text)
+
+    def run():
+        while True:
+            time.sleep(every)
+            now = time.monotonic()
+            if WATCH.is_alive() and now - WATCH.beat < 60 and now - server.beat < 60:
+                try:
+                    say(b"WATCHDOG=1")
+                except OSError:
+                    pass
+    say(b"READY=1")
+    if every:
+        server.beat = time.monotonic()
+        threading.Thread(target=run, daemon=True).start()
+
+
+def main():
+    args = sys.argv[1:]
+    cmd = args.pop(0) if args and not args[0].startswith("-") else "serve"
+    listen, port, hosts, name = "127.0.0.1", PORT, {"localhost", "127.0.0.1"}, None
+    while args:
+        opt = args.pop(0)
+        if opt == "--no-token":
+            Handler.token_needed = False
+        elif opt in ("--listen", "--port", "--allow-host", "--device") and args:
+            val = args.pop(0)
+            if opt == "--listen":
+                listen = val
+            elif opt == "--port":
+                port = int(val)
+            elif opt == "--device":
+                Server.device = val
+            else:
+                name = val.lower()
+                hosts.add(name)
+        else:
+            print(__doc__)
+            return 0 if opt in ("-h", "--help") else 2
+    if cmd == "reset-token":
+        read_token(fresh=True)
+        cmd = "url"
+    if cmd == "url":
+        host = name or ("127.0.0.1" if listen == "0.0.0.0" else listen)
+        # after '#', so the token is not sent as part of a request
+        print(f"http://{host}:{port}/" + (f"login#{read_token()}" if Handler.token_needed else ""))
+        return 0
+    if cmd != "serve" or not WEB:
+        print(__doc__ if WEB else "the web directory was not found")
+        return 2
+    hosts.add(listen.lower())
+    if listen not in ("127.0.0.1", "localhost"):
+        print(f"WARNING: plain http on {listen}: use it only inside a VPN or another protected network", file=sys.stderr)
+    if not Handler.token_needed:
+        print(f"WARNING: no token: whoever can reach {listen}:{port} controls this account", file=sys.stderr)
+    read_token()
+    Handler.hosts = hosts
+    WATCH.start()
+    server = Server((listen, port), Handler)
+    tell_systemd(server)
+    print(f"http://{name or listen}:{port}/" + (" (sign-in link: konsole-web url)" if Handler.token_needed else ""), file=sys.stderr, flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

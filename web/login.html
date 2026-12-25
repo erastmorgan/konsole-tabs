@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Konsole: вход</title>
+<link rel="icon" href="icon.svg">
+<link rel="stylesheet" href="app.css">
+<body class="login">
+<form id="login">
+  <h1>Konsole</h1>
+  <label for="token">Токен доступа</label>
+  <input id="token" type="password" autocomplete="current-password" required autofocus>
+  <button class="primary">Войти</button>
+  <p id="message" role="alert"></p>
+  <p class="hint">Ссылку для входа печатает команда <code>konsole-web url</code> на компьютере с Konsole.</p>
+</form>
+<script src="login.js"></script>

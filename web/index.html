@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
+<title>Konsole</title>
+<link rel="icon" href="icon.svg">
+<link rel="stylesheet" href="vendor/xterm.css">
+<link rel="stylesheet" href="app.css">
+<body>
+<aside id="side">
+  <header>
+    <strong id="host">Konsole</strong>
+    <button id="new-window" title="Открыть новое окно Konsole на компьютере">+ Окно</button>
+  </header>
+  <nav id="windows" aria-label="Окна и вкладки"></nav>
+  <footer>
+    <button id="restore">Восстановить вкладки…</button>
+    <label><input type="checkbox" id="sync"> Переключать вкладку и на компьютере</label>
+  </footer>
+</aside>
+<main>
+  <div id="bar">
+    <button id="toggle" aria-label="Список вкладок" title="Список вкладок">☰</button>
+    <span id="title"></span>
+    <span id="mode"></span>
+    <span class="grow"></span>
+    <button id="cast" class="optional" title="Отправлять ввод во все вкладки окна">Во все</button>
+    <button id="split-side" class="optional" title="Разделить: слева и справа">◫</button>
+    <button id="split-down" class="optional" title="Разделить: сверху и снизу">⊟</button>
+    <button id="view" title="Расположение вкладок и настройки" aria-haspopup="menu">Вид</button>
+    <button id="find" title="Найти (Ctrl+Shift+F)">Найти</button>
+    <button id="smaller" title="Уменьшить шрифт (Ctrl+−)">A−</button>
+    <button id="fit" title="Подогнать шрифт под окно (Ctrl+0)">По ширине</button>
+    <button id="larger" title="Увеличить шрифт (Ctrl++)">A+</button>
+    <button id="more" title="Действия с вкладкой" aria-haspopup="menu">⋯</button>
+  </div>
+  <form id="search" hidden>
+    <input id="query" type="search" placeholder="Найти в выводе" aria-label="Найти в выводе">
+    <button type="button" id="prev">Назад</button><button>Далее</button>
+    <button type="button" id="search-close" aria-label="Закрыть поиск">✕</button>
+  </form>
+  <div id="note" role="status" hidden></div>
+  <div id="stage"></div>
+  <div id="keys" aria-label="Клавиши"></div>
+</main>
+<div id="menu" role="menu" hidden></div>
+<dialog id="dialog"><form method="dialog" id="dialog-form"></form></dialog>
+<div id="toast" role="alert" hidden></div>
+<script src="vendor/xterm.js"></script>
+<script src="vendor/addon-search.js"></script>
+<script src="vendor/addon-unicode11.js"></script>
+<script src="vendor/addon-web-links.js"></script>
+<script src="app.js"></script>

@@ -1,0 +1,20 @@
+[Unit]
+Description=Web page for the Konsole windows of this desktop
+PartOf=graphical-session.target
+After=graphical-session.target
+# it comes back however often it is killed
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+ExecStart=%h/.local/bin/konsole-web
+Restart=always
+RestartSec=2
+WatchdogSec=60
+TimeoutAbortSec=10
+# a restore started from the page goes on when the server is restarted
+KillMode=process
+OOMPolicy=continue
+
+[Install]
+WantedBy=graphical-session.target

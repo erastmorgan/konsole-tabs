@@ -1,0 +1,682 @@
+"use strict";
+const $ = id => document.getElementById(id);
+const el = (tag, props = {}, ...kids) => {
+  const e = Object.assign(document.createElement(tag), props);
+  e.append(...kids);
+  return e;
+};
+const store = {
+  get: (k, d) => { try { return JSON.parse(localStorage.getItem("konsole." + k)) ?? d; } catch { return d; } },
+  set: (k, v) => { try { localStorage.setItem("konsole." + k, JSON.stringify(v)); } catch { /* private mode */ } },
+};
+
+let ws, look = {font: "monospace", size: 15, theme: {}}, home = "", canLive = true;
+let windows = null, active = store.get("active", null);   // {svc, sid}
+let casting = null, zoom = store.get("zoom", null), nextId = 1, retry = 500, drawn = "";
+const waiting = new Map(), panes = new Map();              // "svc/sid" -> Pane
+const KEEP_PANES = 8;
+const keyOf = (svc, sid) => svc + "/" + sid;
+
+// ---------------------------------------------------------------- connection
+const connected = () => ws?.readyState === WebSocket.OPEN && ws.greeted;   // before the greeting the server knows no tabs of this page
+const send = m => connected() && (ws.send(JSON.stringify(m)), true);
+const b64 = bytes => { let s = ""; for (let i = 0; i < bytes.length; i += 8192) s += String.fromCharCode(...bytes.subarray(i, i + 8192)); return btoa(s); };
+const unb64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+
+function call(a, args = {}) {
+  return new Promise((ok, no) => {
+    const id = nextId++;
+    if (!send({t: "do", id, a, args})) return no(new Error("нет связи с компьютером"));
+    waiting.set(id, {ok, no});
+  });
+}
+const run = (a, args) => call(a, args).catch(e => toast(e.message));
+
+function connect() {
+  ws = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws");
+  ws.onopen = () => ws.send(JSON.stringify({key: localStorage.getItem("konsole.key") || ""}));
+  ws.onmessage = e => { heard = Date.now(); receive(JSON.parse(e.data)); };
+  ws.onclose = lost;
+  heard = Date.now();
+}
+
+function lost() {
+  ws.onopen = ws.onmessage = ws.onclose = null;
+  ws.close();
+  for (const w of waiting.values()) w.no(new Error("связь прервалась"));
+  waiting.clear();
+  note();
+  clearTimeout(again);
+  again = setTimeout(connect, retry);
+  retry = Math.min(retry * 2, 10000);
+}
+
+// A phone that wakes up, or a server that hangs, leaves a connection that looks open. Ask, and connect again without an answer.
+let heard = 0, again = 0, version = "";
+function probe() {
+  if (document.hidden) return;
+  if (ws.readyState === WebSocket.CLOSED) { retry = 500; clearTimeout(again); connect(); return; }
+  const asked = Date.now(), mine = ws;
+  send({t: "ping"});
+  setTimeout(() => { if (ws === mine && heard < asked) { retry = 500; lost(); } }, 5000);
+}
+setInterval(() => { if (ws.readyState !== WebSocket.CLOSED) probe(); }, 15000);
+document.addEventListener("visibilitychange", probe);
+for (const e of ["online", "pageshow"]) window.addEventListener(e, probe);
+
+function receive(m) {
+  if (m.t === "denied") {
+    ws.onclose = null;
+    location.replace("/login");
+  } else if (m.t === "hello") {
+    ws.greeted = true;
+    retry = 500;
+    if (version && version !== m.version) return location.reload();   // the server was updated, this page is the old one
+    version = m.version;
+    fresh = true;
+    for (const p of panes.values()) p.open();
+    ({look, home, canLive} = m);
+    Object.assign(look.theme, {selectionBackground: "#2f5d8a", selectionForeground: "#ffffff", selectionInactiveBackground: "#2f5d8a"});
+    $("host").textContent = m.host;
+    document.documentElement.style.setProperty("--term", look.theme.background || "");
+    for (const p of panes.values()) { p.term.options.theme = look.theme; p.term.options.fontFamily = family(); }
+  } else if (m.t === "state") {
+    windows = m.windows;
+    render();
+  } else if (m.t === "done") {
+    const w = waiting.get(m.id);
+    waiting.delete(m.id);
+    if (w) "error" in m ? w.no(new Error(m.error)) : w.ok(m.ok);
+  } else if (m.t === "error") {
+    toast(m.text);
+  } else {
+    for (const p of panes.values()) if (p.ch === m.ch) p.receive(m);
+  }
+}
+
+// ---------------------------------------------------------------- terminals
+const family = () => `"${look.font}", "Hack", Menlo, Consolas, monospace`;
+
+class Pane {
+  constructor(svc, sid) {
+    Object.assign(this, {svc, sid, used: Date.now(), lines: null, cols: 80, rows: 24, ch: 0});
+    this.box = el("div", {className: "pane"});
+    const t = this.term = new Terminal({
+      allowProposedApi: true, scrollback: 20000, fontFamily: family(), fontSize: look.size,
+      theme: look.theme, cursorBlink: false, macOptionIsMeta: true, rightClickSelectsWord: false,
+    });
+    this.finder = new SearchAddon.SearchAddon();
+    t.loadAddon(this.finder);
+    t.loadAddon(new Unicode11Addon.Unicode11Addon());
+    t.unicode.activeVersion = "11";
+    t.loadAddon(new WebLinksAddon.WebLinksAddon((_, url) => window.open(url, "_blank", "noopener")));
+    this.silenceQueries();
+    t.onData(d => this.input(new TextEncoder().encode(withCtrl(d)), d));
+    t.onBinary(d => this.input(Uint8Array.from(d, c => c.charCodeAt(0)), d));
+    t.attachCustomKeyEventHandler(e => this.key(e));
+    this.box.addEventListener("focusin", () => { if (!same(active, this)) select(this.svc, this.sid, false); });
+    this.box.addEventListener("click", e => { if (!e.target.closest(".xterm")) this.term.focus(); });
+    this.touch();
+    this.resizer = new ResizeObserver(() => this.fit());
+    this.resizer.observe(this.box);
+    this.open();
+  }
+
+  // Konsole itself answers the questions programs ask the terminal; a second answer would be typed into the shell
+  silenceQueries() {
+    const p = this.term.parser, yes = () => true;
+    for (const id of [{final: "c"}, {prefix: ">", final: "c"}, {prefix: "=", final: "c"}, {final: "n"},
+      {prefix: "?", final: "n"}, {intermediates: "$", final: "p"}, {prefix: "?", intermediates: "$", final: "p"},
+      {final: "t"}, {prefix: ">", final: "q"}, {prefix: "?", final: "u"}]) p.registerCsiHandler(id, yes);
+    p.registerDcsHandler({intermediates: "$", final: "q"}, yes);
+    p.registerDcsHandler({intermediates: "+", final: "q"}, yes);
+    for (const n of [4, 10, 11, 12]) p.registerOscHandler(n, d => d.includes("?"));
+  }
+
+  // A finger moves the text like the wheel does; sideways the browser scrolls by itself
+  touch() {
+    let y = null, id = null, rest = 0;
+    const find = e => [...e.changedTouches].find(t => t.identifier === id);
+    this.box.addEventListener("touchstart", e => { if (e.touches.length === 1) { y = e.touches[0].clientY; id = e.touches[0].identifier; rest = 0; } else y = null; }, {passive: true});
+    this.box.addEventListener("touchmove", e => {
+      const t = find(e);
+      if (y === null || !t) return;
+      const d = y - t.clientY, before = this.box.scrollTop;
+      if (Math.abs(d) < 4) return;
+      y = t.clientY;
+      this.box.scrollTop += d;
+      if (this.box.scrollTop !== before) return;
+      const t2 = this.term, screen = t2.element.querySelector(".xterm-screen"), row = screen.clientHeight / t2.rows;
+      rest += d;
+      const lines = Math.trunc(rest / row);
+      if (!lines) return;
+      rest -= lines * row;
+      if (t2.buffer.active.type === "normal" && t2.modes.mouseTrackingMode === "none") t2.scrollLines(lines);
+      else screen.dispatchEvent(new WheelEvent("wheel", {deltaY: lines, deltaMode: 1, clientX: t.clientX, clientY: t.clientY, bubbles: true, cancelable: true}));
+    }, {passive: true});
+  }
+
+  get info() { return windows?.find(w => w.svc === this.svc && w.sessions[this.sid])?.sessions[this.sid]; }
+
+  open() {
+    if (this.ch) send({t: "close", ch: this.ch});
+    this.ch = nextId++;
+    this.lines = null;
+    this.ended = false;
+    this.live = !!this.info?.live;
+    this.pid = this.info?.pid;
+    this.term.reset();
+    send({t: "open", ch: this.ch, svc: this.svc, sid: this.sid});
+  }
+
+  receive(m) {
+    const t = this.term;
+    if (m.t === "size") {
+      this.cols = m.cols; this.rows = m.rows;
+      t.resize(m.cols, m.rows);
+      this.fit();
+    } else if (m.t === "out") {
+      t.write(unb64(m.d));
+    } else if (m.t === "text") {
+      this.paint(m.lines);
+    } else if (m.t === "end") {
+      this.ended = true;
+      this.ch = 0;
+      setTimeout(note, 1500);
+      // the tab may be alive: this page fell behind, or konsole-live has just started in it
+      setTimeout(() => { if (this.ended && this.info && panes.get(keyOf(this.svc, this.sid)) === this) this.open(); }, 1000);
+    }
+  }
+
+  // Plain text screens: redraw, and move what scrolled away into the history
+  paint(lines) {
+    const old = this.lines, rows = this.rows;
+    this.lines = lines;
+    const shell = this.info?.agent || /^(zsh|bash|fish)$/.test(this.info?.program || "");
+    let out = `\x1b[?25l\x1b[?7l\x1b[?2004${shell ? "h" : "l"}`;
+    const k = old ? shift(old, lines) : 0;
+    if (k) out += `\x1b[${rows};1H` + "\n".repeat(k);
+    for (let i = 0; i < rows; i++) out += `\x1b[${i + 1};1H\x1b[2K` + (lines[i] || "").replace(/[\x00-\x1f\x7f-\x9f]/g, " ");
+    this.term.write(out);
+  }
+
+  input(bytes, raw) {
+    if (raw === "\x1b[I" || raw === "\x1b[O") return;
+    const w = casting && windows?.find(w => winKey(w) === casting && w.svc === this.svc && w.sessions[this.sid]);
+    const ok = w ? send({t: "cast", svc: w.svc, win: w.id, d: b64(bytes)}) : send({t: "in", ch: this.ch, d: b64(bytes)});
+    if (!ok || !this.ch) toast("Нет связи: ввод не отправлен");
+  }
+
+  key(e) {
+    if (e.type !== "keydown") return true;
+    const mod = e.ctrlKey && e.shiftKey && !e.altKey, stop = f => { e.preventDefault(); f(); return false; };
+    if (mod && e.code === "KeyC") return stop(() => copy(this.term.getSelection()));
+    if (mod && e.code === "KeyV") return false;             // the browser pastes
+    if (mod && e.code === "KeyF") return stop(openSearch);
+    if (e.metaKey && e.code === "KeyF") return stop(openSearch);
+    if (e.metaKey) return false;
+    if (e.shiftKey && !e.ctrlKey && !e.altKey) {
+      if (e.key === "ArrowRight") return stop(() => step(1));
+      if (e.key === "ArrowLeft") return stop(() => step(-1));
+      if (e.key === "Enter") return stop(() => this.input(new TextEncoder().encode("\x1b\r"), ""));
+    }
+    if (e.ctrlKey && !e.altKey) {
+      if (e.key === "+" || e.key === "=") return stop(() => setZoom(1));
+      if (e.key === "-") return stop(() => setZoom(-1));
+      if (e.key === "0") return stop(() => setZoom(0));
+    }
+    return true;
+  }
+
+  // The size in characters belongs to Konsole, so the font adapts to the page
+  fit() {
+    if (!this.box.isConnected || !this.box.clientWidth) return;
+    let size = zoom;
+    if (!size) {
+      const c = (Pane.canvas ||= document.createElement("canvas")).getContext("2d");
+      c.font = `100px ${family()}`;
+      const w = c.measureText("W").width / 100;
+      const wide = (this.box.clientWidth - 26) / this.cols / w, high = (this.box.clientHeight - 10) / this.rows / 1.2;
+      // too small to read is worse than scrolling sideways
+      size = Math.max(6, Math.floor(Math.max(Math.min(wide, high, 22), Math.min(9, high)) * 2) / 2);
+    }
+    if (this.term.options.fontSize !== size) this.term.options.fontSize = size;
+  }
+
+  attach() {
+    if (!this.term.element) this.term.open(this.box);
+    this.used = Date.now();
+    requestAnimationFrame(() => this.fit());
+  }
+
+  dispose() {
+    if (this.ch) send({t: "close", ch: this.ch});
+    this.resizer.disconnect();
+    this.term.dispose();
+    this.box.remove();
+  }
+}
+
+function shift(old, now) {
+  for (let k = 1; k < old.length - 2; k++) {
+    let hits = 0, i = 0;
+    while (i + k < old.length && i < now.length && old[i + k] === now[i]) { if (now[i].trim()) hits++; i++; }
+    if (hits >= 3 && old[0] !== now[0]) return k;
+  }
+  return 0;
+}
+
+function pane(svc, sid) {
+  const k = keyOf(svc, sid);
+  if (!panes.has(k)) panes.set(k, new Pane(svc, sid));
+  return panes.get(k);
+}
+const current = () => active && panes.get(keyOf(active.svc, active.sid));
+
+// ---------------------------------------------------------------- windows and tabs
+const refocus = () => { if (!$("dialog").open && $("menu").hidden && !document.body.classList.contains("side")) current()?.term.focus(); };
+const plural = (n, one, few, many) => n % 10 === 1 && n % 100 !== 11 ? one : n % 10 > 1 && n % 10 < 5 && (n % 100 < 12 || n % 100 > 14) ? few : many;
+const same = (a, b) => !!a && !!b && a.svc === b.svc && a.sid === b.sid;
+const at = (w, sid) => ({svc: w.svc, win: w.id, sid, pid: w.sessions[sid]?.pid});
+const winKey = w => w.svc + "#" + w.id;
+const leaves = n => typeof n === "number" ? [n] : n.items.flatMap(leaves);
+const allTabs = () => (windows || []).flatMap(w => w.tabs.map(tab => ({w, tab, ids: leaves(tab)})));
+const find = a => a && allTabs().find(t => t.w.svc === a.svc && t.ids.includes(a.sid));
+
+// Konsole was closed and opened again, perhaps with the computer: all numbers are new, and the windows come one by one.
+// For two minutes the tab that was open here is looked for by its name.
+let wanted = null, fresh = true;   // fresh: the first list after connecting
+function comeBack() {
+  if (!wanted && active?.title && (fresh || !windows.length) && !windows.some(w => w.svc === active.svc)) wanted = {...active, until: Date.now() + 120000};
+  if (windows.length) fresh = false;
+  if (!wanted || !windows.length) return;
+  const named = allTabs().flatMap(t => t.ids.map(sid => ({svc: t.w.svc, sid, ...t.w.sessions[sid]}))).filter(s => s.title === wanted.title);
+  const s = named.find(s => s.cwd === wanted.cwd) || named[0];
+  if (s) active = {svc: s.svc, sid: s.sid};
+  if (s || Date.now() > wanted.until) wanted = null;
+}
+
+function select(svc, sid, focus = true) {
+  active = {svc, sid};
+  wanted = null;
+  store.set("active", active);
+  const t = find(active);
+  if (t && $("sync").checked) run("select", at(t.w, sid));
+  document.body.classList.remove("side");
+  render();
+  if (focus) current()?.term.focus();
+}
+
+function step(d) {
+  const list = allTabs(), i = list.findIndex(t => t === undefined || (active && t.w.svc === active.svc && t.ids.includes(active.sid)));
+  if (list.length) { const t = list[(i + d + list.length) % list.length]; select(t.w.svc, t.ids[0]); }
+}
+
+function render() {
+  if (!windows) return;
+  comeBack();
+  let here = find(active);
+  if (here) expected = 0;
+  else if (Date.now() < expected) return;                // just created, the list with it is on its way
+  if (!here && windows.length) {
+    const w = windows.find(w => active && w.svc === active.svc) || windows[0];
+    active = {svc: w.svc, sid: w.current};
+    here = find(active);
+  }
+  if (casting && !windows.some(w => winKey(w) === casting)) casting = null;
+  renderSide(here);
+  renderStage(here);
+  const s = here && here.w.sessions[active.sid];
+  if (s && !wanted && (active.title !== s.title || active.cwd !== s.cwd)) {
+    active = {svc: active.svc, sid: active.sid, title: s.title, cwd: s.cwd};
+    store.set("active", active);
+  }
+  $("title").textContent = s ? s.title : "";
+  $("mode").textContent = s ? (s.live ? "" : "текст без цвета") : "";
+  $("mode").title = s && !s.live ? "Konsole отдаёт содержимое этой вкладки только текстом. Полный режим работает в новых вкладках." : "";
+  document.title = s ? s.title + " — Konsole" : "Konsole";
+  for (const id of ["cast", "split-side", "split-down", "find", "smaller", "fit", "larger", "more"]) $(id).disabled = !s;
+  $("cast").classList.toggle("on", !!casting && !!here && casting === winKey(here.w));
+  for (const [k, p] of panes) {
+    const info = p.info;
+    if (!info) { p.dispose(); panes.delete(k); }
+    else if (info.pid !== p.pid) p.open();                // the number went to a new tab
+    else if (info.live !== p.live) p.open();              // konsole-live was started or left in this tab
+  }
+  note();
+}
+
+// Tabs on the left, right, top or bottom
+const PLACES = {left: "слева", right: "справа", top: "сверху", bottom: "снизу"};
+let place = "left", shown = "";
+const flat = () => place === "top" || place === "bottom";
+function setPlace(p) {
+  place = PLACES[p] ? p : "left";
+  store.set("tabs", place);
+  document.body.dataset.tabs = place;
+  document.body.classList.remove("side", "noside");
+  render();
+  refocus();
+}
+new ResizeObserver(() => { shown = ""; render(); }).observe($("windows"));
+$("windows").addEventListener("wheel", e => {            // an ordinary wheel moves a horizontal strip too
+  if (flat() && !e.shiftKey && Math.abs(e.deltaY) > Math.abs(e.deltaX)) { $("windows").scrollLeft += e.deltaY; e.preventDefault(); }
+}, {passive: false});
+
+let clicked = "", pressed = false;                                       // rebuilding the list under the pointer would lose the click
+$("windows").addEventListener("pointerdown", () => pressed = true);
+for (const type of ["pointerup", "pointercancel"]) addEventListener(type, () => { if (pressed) setTimeout(() => { pressed = false; render(); }); });
+
+function renderSide(here) {
+  if (pressed) return;
+  const nav = $("windows"), top = nav.scrollTop, left = nav.scrollLeft;
+  const focused = document.activeElement?.dataset?.id;
+  nav.replaceChildren(...windows.flatMap((w, i) => [
+    el("div", {className: "win"},
+      el("span", {textContent: windows.length > 1 ? `Окно ${i + 1}` : "Окно"}),
+      el("button", {textContent: "+", title: "Новая вкладка", ariaLabel: "Новая вкладка", onclick: () => newTab(w)}),
+      el("button", {textContent: "⋯", title: "Действия с окном", ariaLabel: "Действия с окном", onclick: e => windowMenu(e, w)})),
+    ...w.tabs.map(tab => {
+      const ids = leaves(tab), on = here && here.tab === tab;
+      const s = w.sessions[on ? active.sid : ids[0]];
+      const go = el("button", {className: "go", title: `${s.title}\n${s.cwd}`, onclick: e => {
+        const again = e.detail === 2 && clicked === winKey(w) + ids[0];
+        clicked = winKey(w) + ids[0];
+        again ? rename(w, on ? active.sid : ids[0]) : select(w.svc, on ? active.sid : ids[0]);
+      }},
+        el("span", {className: "dot" + (s.live ? " live" : ""), title: s.live ? "Полный режим" : "Только текст"}),
+        el("span", {className: "name", textContent: s.title}),
+        el("span", {className: "kind", textContent: [ids.length > 1 ? `${ids.length} ${plural(ids.length, "панель", "панели", "панелей")}` : "", s.agent || (s.busy ? s.program : "")].filter(Boolean).join(" · ")}));
+      go.dataset.id = winKey(w) + ids[0];
+      const row = el("div", {className: "tab" + (on ? " on" : "")}, go,
+        el("button", {className: "x", textContent: "✕", ariaLabel: "Закрыть вкладку", title: "Закрыть вкладку",
+          onclick: e => { if (e.detail < 2) closeTab(w, ids); }}));   // the second click of a double one lands on a neighbour
+      row.oncontextmenu = e => { e.preventDefault(); tabMenu(e, w, on ? active.sid : ids[0]); };
+      return row;
+    }),
+  ]));
+  nav.scrollTop = top;
+  nav.scrollLeft = left;
+  const sign = here ? winKey(here.w) + here.ids[0] + place : "";
+  if (sign !== shown) { shown = sign; nav.querySelector(".tab.on")?.scrollIntoView({block: "nearest", inline: "nearest"}); }
+  if (focused) nav.querySelector(`[data-id="${CSS.escape(focused)}"]`)?.focus();
+}
+
+function renderStage(here) {
+  const sign = here ? here.w.svc + JSON.stringify(here.tab) : "none";
+  if (sign !== drawn) {
+    drawn = sign;
+    if (!here) {
+      $("stage").replaceChildren(el("div", {className: "empty"}, el("div", {textContent: "На компьютере нет открытых окон Konsole"}),
+        el("button", {className: "primary", textContent: "Открыть окно", onclick: newWindow}),
+        el("button", {textContent: "Восстановить вкладки…", onclick: restore})));
+      return;
+    }
+    const build = n => {
+      if (typeof n === "number") return pane(here.w.svc, n).box;
+      return el("div", {className: "group " + n.dir}, ...n.items.map(build));
+    };
+    $("stage").replaceChildren(build(here.tab));
+    for (const id of here.ids) pane(here.w.svc, id).attach();
+    current()?.term.focus();
+    const hidden = [...panes].filter(([, p]) => !p.box.isConnected).sort((a, b) => a[1].used - b[1].used);
+    while (panes.size > KEEP_PANES && hidden.length) { const [k, p] = hidden.shift(); p.dispose(); panes.delete(k); }
+  }
+  for (const p of panes.values()) p.box.classList.toggle("on", same(active, p));
+}
+
+function note() {
+  let text = "";
+  if (!connected()) text = "Нет связи с компьютером, подключаюсь…";
+  else if (current()?.ended) text = "Вкладка закрыта или не отвечает";
+  else if (find(active)?.w.hung) text = "Konsole не отвечает: возможно, на компьютере открыт его диалог";
+  else if (casting) text = "Ввод уходит во все вкладки окна";
+  $("note").textContent = text;
+  $("note").hidden = !text;
+}
+
+// ---------------------------------------------------------------- actions
+let expected = 0;
+function go(r) {
+  if (!r) return;
+  active = {svc: r.svc, sid: r.sid};
+  wanted = null;
+  store.set("active", active);
+  drawn = "";
+  expected = Date.now() + 4000;
+  setTimeout(render, 4100);
+  render();
+}
+const cwdNow = () => find(active)?.w.sessions[active.sid]?.cwd || home;
+
+async function newWindow() {
+  toast("Открываю окно…");
+  const r = await run("new_window", {cwd: home});
+  if (r) { toast(""); go(r); }
+}
+
+async function newTab(w) {
+  const v = await ask("Новая вкладка", [
+    {name: "cwd", label: "Каталог", value: cwdNow()},
+    ...(w.profiles.length > 1 ? [{name: "profile", label: "Профиль", value: w.defaultProfile, options: w.profiles}] : []),
+  ], "Открыть");
+  if (v) go(await run("new_tab", {svc: w.svc, win: w.id, ...v}));
+}
+
+async function split(side) {
+  const t = find(active);
+  if (t) go(await run("split", {...at(t.w, active.sid), side}));
+}
+
+async function rename(w, sid) {
+  const where = at(w, sid);
+  const v = await ask("Переименовать вкладку", [{name: "title", label: "Название", value: w.sessions[sid].format}], "Сохранить",
+    "Можно использовать подстановки Konsole: %d — каталог, %n — программа.");
+  if (v) run("rename", {...where, title: v.title});
+}
+
+async function closeTab(w, ids) {
+  const busy = ids.map(i => w.sessions[i]).filter(s => s.busy);
+  if (busy.length && !await ask("Закрыть вкладку?", [], "Закрыть", `Работает: ${busy.map(s => s.agent || s.program).join(", ")}. Процесс будет завершён.`, true)) return;
+  for (const sid of ids) await run("close", at(w, sid));
+}
+
+async function closeWindow(w) {
+  const n = Object.keys(w.sessions).length, busy = Object.values(w.sessions).filter(s => s.busy).length;
+  if (await ask("Закрыть окно?", [], "Закрыть окно", `Вкладок: ${n}, из них с работающими программами: ${busy}. Все они будут завершены.`, true))
+    run("close_window", {svc: w.svc, win: w.id});
+}
+
+async function restore() {
+  const list = await run("snapshots");
+  if (!list) return;
+  if (!list.length) return toast("Снимков пока нет");
+  const box = el("div", {className: "snaps"});
+  const option = (value, head, sub, checked) => box.append(el("label", {}, el("input", {type: "radio", name: "file", value, checked}),
+    el("span", {}, head, el("small", {textContent: sub}))));
+  option("", "Последние", "Последний снимок и окна, закрытые вместе с ним", true);
+  for (const s of list) {
+    const all = s.windows.flat();
+    option(s.file, new Date(s.saved).toLocaleString("ru") + (s.thisBoot ? "" : " · до перезагрузки"),
+      `Окон: ${s.windows.length}, вкладок: ${all.length}, с агентами: ${s.agents}. ${all.slice(0, 6).join(", ")}${all.length > 6 ? "…" : ""}`);
+  }
+  const v = await ask("Восстановить вкладки", [box, ...(canLive ? [{name: "live", label: "Открыть в полном режиме (цвет, курсор, история)", value: true, check: true}] : [])],
+    "Восстановить", "Сессии, которые уже открыты, пропускаются.");
+  if (!v) return;
+  toast("Восстанавливаю…");
+  const r = await run("restore", v);
+  if (r) toast(r);
+}
+
+function saveOutput() {
+  const b = current().term.buffer.active, lines = [];
+  for (let i = 0; i < b.length; i++) {
+    const l = b.getLine(i), s = l.translateToString(true);
+    if (l.isWrapped && lines.length) lines[lines.length - 1] += s; else lines.push(s);
+  }
+  const url = URL.createObjectURL(new Blob([lines.join("\n").trimEnd() + "\n"], {type: "text/plain"}));
+  el("a", {href: url, download: "konsole.txt"}).click();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+
+async function copy(text) {
+  if (!text) return;
+  try { await navigator.clipboard.writeText(text); } catch {
+    const t = el("textarea", {value: text});            // plain http has no clipboard API
+    document.body.append(t); t.select(); document.execCommand("copy"); t.remove();
+    current()?.term.focus();
+  }
+}
+
+// ---------------------------------------------------------------- menus and dialogs
+function openMenu(e, items) {
+  const m = $("menu");
+  m.replaceChildren(...items.map(i => i ? el("button", {role: "menuitem", textContent: i[0], onclick: () => { m.hidden = true; i[1](); refocus(); }}) : el("hr")));
+  m.hidden = false;
+  const r = e.type === "contextmenu" ? {left: e.clientX, bottom: e.clientY} : e.currentTarget.getBoundingClientRect();
+  m.style.left = Math.max(4, Math.min(r.left, innerWidth - m.offsetWidth - 6)) + "px";
+  m.style.top = Math.max(4, Math.min(r.bottom + 3, innerHeight - m.offsetHeight - 6)) + "px";
+  m.querySelector("button").focus();
+  e.stopPropagation();
+}
+
+function tabMenu(e, w, sid) {
+  const s = w.sessions[sid], here = at(w, sid), t = allTabs().find(t => t.w === w && t.ids.includes(sid));
+  openMenu(e, [
+    ["Переименовать…", () => rename(w, sid)],
+    [flat() ? "Переместить левее" : "Переместить выше", () => run("move", {...here, step: -1})],
+    [flat() ? "Переместить правее" : "Переместить ниже", () => run("move", {...here, step: 1})],
+    null,
+    ["Разделить: слева и справа", () => { select(w.svc, sid); split(true); }],
+    ["Разделить: сверху и снизу", () => { select(w.svc, sid); split(false); }],
+    null,
+    [(s.activity ? "✓ " : "") + "Следить за активностью", () => run("monitor", {...here, what: "activity", on: !s.activity})],
+    [(s.silence ? "✓ " : "") + "Следить за тишиной", () => run("monitor", {...here, what: "silence", on: !s.silence})],
+    ...(w.profiles.length > 1 ? w.profiles.map(p => [(p === s.profile ? "✓ " : "") + `Профиль: ${p}`, () => run("profile", {...here, profile: p})]) : []),
+    [(casting === winKey(w) ? "✓ " : "") + "Вводить во все вкладки окна", () => { select(w.svc, sid); toggleCast(); }],
+    null,
+    ["Сохранить вывод в файл", () => { select(w.svc, sid); setTimeout(saveOutput, 600); }],
+    ...(t.ids.length > 1 ? [["Закрыть панель", () => closeTab(w, [sid])]] : []),
+    ["Закрыть вкладку", () => closeTab(w, t.ids)],
+  ]);
+}
+
+function windowMenu(e, w) {
+  openMenu(e, [["Новая вкладка…", () => newTab(w)], ["Закрыть окно", () => closeWindow(w)]]);
+}
+
+function ask(title, fields, action, text = "", danger = false) {
+  const d = $("dialog"), f = $("dialog-form");
+  if (d.open) d.close("");
+  f.replaceChildren(el("h2", {textContent: title}), ...(text ? [el("p", {textContent: text})] : []), ...fields.map(x => {
+    if (x instanceof Node) return x;
+    if (x.check) return el("label", {className: "check"}, el("input", {type: "checkbox", name: x.name, checked: x.value}), x.label);
+    const i = x.options ? el("select", {name: x.name}, ...x.options.map(o => new Option(o, o, false, o === x.value))) : el("input", {name: x.name, value: x.value, autocomplete: "off"});
+    return el("label", {}, x.label, i);
+  }), el("div", {className: "buttons"}, el("button", {type: "button", textContent: "Отмена", onclick: () => d.close("")}),
+    el("button", {value: "ok", textContent: action, className: danger ? "danger" : "primary"})));
+  d.returnValue = "";
+  d.showModal();
+  const first = f.querySelector("input:not([type=radio]):not([type=checkbox])");
+  first ? first.select() : f.querySelector("[value=ok]").focus();
+  return new Promise(done => d.addEventListener("close", () => {
+    const v = d.returnValue === "ok" ? Object.fromEntries(new FormData(f)) : null;
+    if (v) for (const c of f.querySelectorAll("input[type=checkbox]")) v[c.name] = c.checked;
+    current()?.term.focus();
+    done(v);
+  }, {once: true}));
+}
+
+let toastTimer;
+function toast(text) {
+  clearTimeout(toastTimer);
+  $("toast").textContent = text;
+  $("toast").hidden = !text;
+  toastTimer = setTimeout(() => $("toast").hidden = true, 6000);
+}
+
+function setZoom(d) {
+  zoom = d ? Math.max(6, Math.min(40, (current()?.term.options.fontSize || look.size) + d)) : null;
+  store.set("zoom", zoom);
+  for (const p of panes.values()) p.fit();
+  refocus();
+}
+
+function openSearch() { $("search").hidden = false; $("query").select(); }
+function search(back) {
+  const q = $("query").value, p = current();
+  if (!q || !p) return;
+  if (!p.finder[back ? "findPrevious" : "findNext"](q)) toast("Не найдено");
+}
+
+// ---------------------------------------------------------------- on-screen keys
+let ctrl = false;
+function withCtrl(d) {
+  if (!ctrl || d.length !== 1) return d;
+  setCtrl(false);
+  const c = d.toUpperCase().charCodeAt(0);
+  return c >= 64 && c < 96 ? String.fromCharCode(c & 31) : d;
+}
+const setCtrl = on => { ctrl = on; $("keys").firstChild.classList.toggle("on", on); };
+const arrow = c => () => (current()?.term.modes.applicationCursorKeysMode ? "\x1bO" : "\x1b[") + c;
+const KEYS = [["Esc", "\x1b"], ["Tab", "\t"], ["⇧Tab", "\x1b[Z"], ["↑", arrow("A")], ["↓", arrow("B")], ["←", arrow("D")], ["→", arrow("C")],
+  ["^C", "\x03"], ["^D", "\x04"], ["Enter", "\r"], ["⇧Enter", "\x1b\r"], ["PgUp", "\x1b[5~"], ["PgDn", "\x1b[6~"]];
+$("keys").append(el("button", {textContent: "Ctrl", onclick: () => { setCtrl(!ctrl); current()?.term.focus(); }}),
+  ...KEYS.map(([name, seq]) => el("button", {textContent: name, onclick: () => {
+    const p = current();
+    if (p) { p.input(new TextEncoder().encode(typeof seq === "string" ? seq : seq()), ""); p.term.focus(); }
+  }})));
+$("keys").addEventListener("pointerdown", e => e.preventDefault());   // keep the phone keyboard open
+
+// ---------------------------------------------------------------- wiring
+$("toggle").onclick = () => document.body.classList.toggle(innerWidth > 800 || flat() ? "noside" : "side");
+$("bar").addEventListener("click", e => { if (e.target.closest("#toggle")) refocus(); });
+$("view").onclick = e => openMenu(e, [
+  ...Object.entries(PLACES).map(([p, name]) => [(p === place ? "✓ " : "") + `Вкладки ${name}`, () => setPlace(p)]),
+  null,
+  ["Найти…", openSearch],
+  [(zoom ? "" : "✓ ") + "Шрифт по размеру страницы", () => setZoom(0)],
+  [($("sync").checked ? "✓ " : "") + "Переключать вкладку и на компьютере", () => $("sync").click()],
+  ["Восстановить вкладки…", restore],
+]);
+$("stage").addEventListener("pointerdown", () => document.body.classList.remove("side"));
+$("new-window").onclick = newWindow;
+$("restore").onclick = restore;
+$("sync").checked = store.get("sync", true);
+$("sync").onchange = () => { store.set("sync", $("sync").checked); refocus(); };
+$("split-side").onclick = () => split(true);
+$("split-down").onclick = () => split(false);
+$("find").onclick = openSearch;
+$("smaller").onclick = () => setZoom(-1);
+$("larger").onclick = () => setZoom(1);
+$("fit").onclick = () => setZoom(0);
+$("more").onclick = e => { const t = find(active); if (t) tabMenu(e, t.w, active.sid); };
+async function toggleCast() {
+  const t = find(active);
+  if (casting) casting = null;
+  else if (t && await ask("Отправлять ввод во все вкладки?", [], "Включить", `Каждое нажатие попадёт во все вкладки этого окна (${Object.keys(t.w.sessions).length}), включая вкладки с агентами.`, true)) casting = winKey(t.w);
+  render();
+  refocus();
+}
+$("cast").onclick = toggleCast;
+$("search").onsubmit = e => { e.preventDefault(); search(false); };
+$("prev").onclick = () => search(true);
+$("search-close").onclick = () => { $("search").hidden = true; current()?.finder.clearDecorations(); current()?.term.focus(); };
+$("query").onkeydown = e => { if (e.key === "Escape") $("search-close").click(); };
+document.addEventListener("pointerdown", e => { if (!$("menu").contains(e.target)) $("menu").hidden = true; });
+setPlace(store.get("tabs", "left"));
+document.addEventListener("keydown", e => {
+  const items = [...$("menu").querySelectorAll("button")], i = items.indexOf(document.activeElement);
+  if ($("menu").hidden) {
+    if (e.key === "Escape" && document.body.classList.contains("side")) { document.body.classList.remove("side"); refocus(); }
+  } else if (e.key === "Escape" || e.key === "Tab") {
+    $("menu").hidden = true;
+    refocus();
+  } else {
+    const to = {ArrowDown: i + 1, ArrowUp: i - 1, Home: 0, End: -1}[e.key];
+    if (to === undefined) return;
+    items.at(to % items.length).focus();
+  }
+  if (["Escape", "Tab", "ArrowDown", "ArrowUp", "Home", "End"].includes(e.key) && i >= 0) e.preventDefault();
+});
+connect();
