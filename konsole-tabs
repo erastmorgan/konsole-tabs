@@ -7,12 +7,14 @@
   konsole-tabs restore --from FILE|N   restore a specific snapshot (N = index from `list`)
   konsole-tabs restore --dry-run       print what would be done
   konsole-tabs restore --notify        show a desktop notification with the result
+  konsole-tabs restore --live          run every restored tab through konsole-live (full mirror in konsole-web)
   konsole-tabs list            list stored snapshots (newest first)
   konsole-tabs show [N]        print a snapshot
   konsole-tabs hold N|FILE     pin a snapshot for the next restore and pause saving until then
 
 State: ~/.local/state/konsole-tabs/{current.json,snapshots/*.json,restore.log}
 """
+import fcntl
 import glob
 import json
 import os
@@ -33,6 +35,11 @@ HOLD = os.path.join(STATE, "hold")  # saving paused until the next restore
 CODEX = os.environ.get("CODEX_HOME") or os.path.join(HOME, ".codex")
 CODEX_MAP = os.path.join(STATE, "codex-tabs.json")  # codex process -> thread, from earlier snapshots
 LOG = os.path.join(STATE, "restore.log")
+RESTORED = os.path.join(STATE, "restored.json")  # window of a snapshot -> the window opened for it
+ALIVE = os.path.join(STATE, "alive.json")  # boot id -> last time Konsole was seen running
+LIVE_DIR = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}", "konsole-live")
+SHUTDOWN_GAP = 120     # windows closed this close to the end of a session were closed by the shutdown
+REOPEN_WITHIN = 3600   # a manual restore also reopens the windows closed last, if it was this recent
 KEEP = 300
 QDBUS = "qdbus6" if subprocess.run(["which", "qdbus6"], capture_output=True).returncode == 0 else "qdbus"
 UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
@@ -41,9 +48,12 @@ UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{
 def log(msg):
     os.makedirs(STATE, exist_ok=True)
     line = f"{datetime.now():%Y-%m-%d %H:%M:%S} {msg}"
-    print(line, file=sys.stderr)
     with open(LOG, "a") as f:
         f.write(line + "\n")
+    try:
+        print(line, file=sys.stderr)
+    except OSError:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), 2)   # whoever started this is gone, the work goes on
 
 
 def q(*args, check=False):
@@ -88,6 +98,44 @@ def children_map():
     return m
 
 
+def state_of(pid):
+    """(state, parent, foreground group of its terminal)"""
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            rest = f.read().rsplit(")", 1)[1].split()
+        return rest[0], int(rest[1]), int(rest[5])
+    except (OSError, ValueError, IndexError):
+        return "", 0, 0
+
+
+KIDS = {}   # Konsole process -> what is known about its children
+
+
+def settled(pid):
+    """Wait while a tab of this Konsole is closing; returns the processes of its tabs.
+
+    Konsole 25.12 crashes with all its tabs when it is asked about them over D-Bus between the end of a
+    shell and the removal of its tab."""
+    end = time.monotonic() + 3
+    while True:
+        now, kids = time.monotonic(), {}
+        for path in glob.glob(f"/proc/{pid}/task/*/children"):
+            try:
+                with open(path) as f:
+                    kids.update((int(p), state_of(p)[0]) for p in f.read().split())
+            except OSError:
+                pass   # a thread has ended
+        seen = KIDS.setdefault(pid, {"all": set(), "dead": {}, "quiet": now + 0.3})   # a shell may have ended just before
+        if seen["all"] - set(kids):
+            seen["quiet"] = now + 0.3
+        seen["all"] = set(kids)
+        seen["dead"] = {p: seen["dead"].get(p, now) for p, state in kids.items() if state in ("Z", "")}
+        waiting = any(now - at < 3 for at in seen["dead"].values())
+        if now >= end or (now >= seen["quiet"] and not waiting):
+            return {p for p in kids if p not in seen["dead"]}
+        time.sleep(0.03)
+
+
 def descendants(pid, cmap):
     out, stack = [], [pid]
     while stack:
@@ -95,6 +143,28 @@ def descendants(pid, cmap):
         out.append(p)
         stack.extend(cmap.get(p, []))
     return out
+
+
+def live_socket(pid):
+    path = os.path.join(LIVE_DIR, f"{pid}.sock")
+    # a killed relay leaves its socket behind, and the pid may belong to something else by now
+    alive = pid and os.path.exists(path) and any(os.path.basename(a) == "konsole-live" for a in cmdline(pid)[:4])
+    return path if alive else None
+
+
+def tab_pids(shell, fg, cmap):
+    """(shell, foreground, relay): looks through konsole-live, which has the real shell inside."""
+    relay = next((p for p in (shell, fg) if live_socket(p)), None)
+    inner = relay
+    for _ in range(2):  # the tab's process -> relay -> the real shell
+        if not cmap.get(inner):
+            return shell, fg, None
+        inner = cmap[inner][0]
+    try:
+        with open(f"/proc/{inner}/stat") as f:
+            return inner, int(f.read().rsplit(")", 1)[1].split()[5]), relay
+    except (OSError, ValueError, IndexError):
+        return inner, inner, relay
 
 
 def is_claude(argv):
@@ -342,60 +412,321 @@ def konsole_services():
     return sorted(svcs, key=lambda s: int(s.rsplit("-", 1)[1]) if "-" in s else 0)
 
 
+def last_state():
+    """The snapshot written last, {} when there is none."""
+    try:
+        with open(CURRENT) as f:
+            snap = json.load(f)
+        return snap if isinstance(snap, dict) and isinstance(snap.get("windows"), list) else {}
+    except (OSError, ValueError):
+        return {}
+
+
 def windows_of(svc):
     out = q(svc) or ""
     return sorted((p.strip() for p in out.splitlines() if re.fullmatch(r"\s*/Windows/\d+", p)),
                   key=lambda p: int(p.rsplit("/", 1)[1]))
 
 
-def take_snapshot():
+def window_title(svc, wpath):
+    settled(service_pid(svc))
+    paths = re.findall(r"^\s*(/konsole/MainWindow_\d+)\s*$", q(svc) or "", re.M)
+    if len(paths) == 1 and len(windows_of(svc)) == 1:
+        return q(svc, paths[0], "org.freedesktop.DBus.Properties.Get", "org.qtproject.Qt.QWidget", "windowTitle")
+    # several windows in one process (Ctrl+Shift+N): /Windows/N and MainWindow_M are numbered differently
+    return q(svc, f"/Sessions/{q(svc, wpath, 'currentSession')}", "title", 1)
+
+
+def kwin_windows():
+    """Konsole windows as KWin sees them. Wayland clients do not know their own position."""
+    out = []
+    try:
+        ids = re.findall(r"\{[0-9a-f-]{36}\}", q("--literal", "org.kde.KWin", "/WindowsRunner",
+                                                 "org.kde.krunner1.Match", "konsole") or "")
+        for uid in dict.fromkeys(ids):
+            text = q("org.kde.KWin", "/KWin", "getWindowInfo", uid) or ""
+            # an empty list is printed without a line break: "activities: caption: ..."
+            info = dict(re.findall(r"^(?:activities: (?=caption: ))?(\w+): (.*)$", text, re.M))
+            if "konsole" in info.get("resourceClass", ""):
+                out.append(info)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return out
+
+
+def geometry_of(svc, wpath, kwin):
+    title = window_title(svc, wpath)
+    same = [w for w in kwin if title and w.get("caption") == title] or \
+           [w for w in kwin if title and w.get("caption", "").startswith(title)]
+    if len(same) != 1:
+        return None
+    w = same[0]
+    try:
+        geo = {k: round(float(w[k])) for k in ("x", "y", "width", "height")}
+    except (KeyError, ValueError):
+        return None
+    on = lambda k: w.get(k, "0") not in ("0", "false", "")
+    geo.update(maximized=on("maximizeHorizontal") and on("maximizeVertical"),
+               fullscreen=on("fullscreen"), minimized=on("minimized"))
+    if w.get("desktops"):
+        geo["desktops"] = w["desktops"].split(",")
+    return geo
+
+
+def place_window(pid, geo):
+    """Put the window of a Konsole process where it was, with a one-shot KWin script."""
+    if not geo:
+        return
+    js = """
+const pid = %d, g = %s;
+// one process may have several windows, the one just opened is the last
+for (const w of workspace.windowList().filter(w => w.pid === pid && w.normalWindow).slice(-1)) {
+    if (g.desktops) {
+        const d = workspace.desktops.filter(d => g.desktops.includes(d.id));
+        if (d.length) w.desktops = d;
+    }
+    const all = workspace.virtualScreenGeometry;
+    const width = Math.min(g.width, all.width), height = Math.min(g.height, all.height);
+    const x = Math.max(all.x, Math.min(g.x, all.x + all.width - width));
+    const y = Math.max(all.y, Math.min(g.y, all.y + all.height - height));
+    if (g.maximized) {
+        const s = workspace.screenAt({x: x + width / 2, y: y + height / 2});
+        if (s) workspace.sendClientToScreen(w, s);
+        w.setMaximize(true, true);
+    } else {
+        w.setMaximize(false, false);
+        w.frameGeometry = {x: x, y: y, width: width, height: height};
+    }
+    if (g.fullscreen) w.fullScreen = true;
+    if (g.minimized) w.minimized = true;
+}
+""" % (pid, json.dumps(geo))
+    path = os.path.join(STATE, f"place-{pid}.js")
+    name = f"konsole-tabs-{pid}"
+    try:
+        with open(path, "w") as f:
+            f.write(js)
+        num = q("org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting.loadScript", path, name)
+        if num and int(num) >= 0:
+            q("org.kde.KWin", f"/Scripting/Script{num}", "org.kde.kwin.Script.run")
+            time.sleep(0.3)
+        q("org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting.unloadScript", name)
+    except (OSError, ValueError, subprocess.SubprocessError) as e:
+        log(f"could not place the window: {e}")
+    finally:
+        if os.path.exists(path):
+            os.remove(path)
+
+
+def process_id(pid):
+    return f"{pid}:{int(start_time(pid))}:"
+
+
+def window_id(svc, wpath):
+    return process_id(service_pid(svc)) + wpath.rsplit("/", 1)[1]
+
+
+def service_pid(svc):
+    out = q("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus.GetConnectionUnixProcessID", svc)
+    return int(out) if out and out.isdigit() else 0
+
+
+def take_snapshot(geometry=False):
     cmap = children_map()
-    windows = []
-    codex = []
+    kwin = kwin_windows() if geometry else []
+    windows, codex = [], []
     for svc in konsole_services():
-        for wpath in windows_of(svc):
-            sl = q(svc, wpath, "sessionList")
-            if not sl:
-                continue
-            current = q(svc, wpath, "currentSession")
-            tabs = []
-            for sid in sl.split():
-                sp = f"/Sessions/{sid}"
-                shell = int(q(svc, sp, "processId") or 0)
-                fg = int(q(svc, sp, "foregroundProcessId") or 0)
-                tab = {
-                    "title_local": q(svc, sp, "tabTitleFormat", 0),
-                    "title_remote": q(svc, sp, "tabTitleFormat", 1),
-                    "shown_title": q(svc, sp, "title", 1),
-                    "profile": q(svc, sp, "profile"),
-                    "cwd": cwd_of(shell) or HOME,
-                    "active": sid == current,
-                }
-                ag = detect_agent(shell, fg, cmap)
-                if ag:
-                    kind, sess, pid, argv = ag
-                    tab.update(kind=kind, session_id=sess, cwd=cwd_of(pid) or tab["cwd"], argv=argv)
-                    if kind == "codex":
-                        codex.append({"pid": pid, "argv": argv, "cwd": tab["cwd"], "tab": tab,
-                                      "text": lambda svc=svc, sp=sp: q(svc, sp, "getAllDisplayedText", "true") or ""})
-                else:
-                    tab["kind"] = "shell"
-                tabs.append(tab)
-            windows.append({"tabs": tabs})
+        pid, mine, agents_here = service_pid(svc), [], []
+        try:
+            settled(pid)
+            found = [read_tabs(svc, wpath, pid, cmap) for wpath in windows_of(svc)]
+            for wpath, tabs, agents in filter(None, found):
+                win = {"id": window_id(svc, wpath), "tabs": tabs}
+                geo = geometry_of(svc, wpath, kwin) if geometry else None
+                if geo:
+                    win["geometry"] = geo
+                mine.append(win)
+                agents_here += agents
+        except subprocess.TimeoutExpired:
+            # it hangs: what was known about it stays, the other windows are read
+            mine = [w for w in last_state().get("windows", []) if str(w.get("id")).startswith(process_id(pid))]
+            agents_here = []
+        windows += mine
+        codex += agents_here
     threads = codex_assign(codex, cmap)
     for c in codex:
         c["tab"]["session_id"] = threads.get(c["pid"])
     return windows
 
 
+def read_tabs(svc, wpath, konsole, cmap):
+    """(window path, tabs, codex tabs still without a thread) or None when the window is closing."""
+    def ask(*args):
+        settled(konsole)
+        return q(svc, *args)
+
+    def screen(sp):
+        try:
+            return ask(sp, "getAllDisplayedText", "true") or ""
+        except subprocess.TimeoutExpired:
+            return ""
+
+    sl = ask(wpath, "sessionList")
+    if not sl:
+        return None
+    current = ask(wpath, "currentSession")
+    tabs, codex = [], []
+    for sid in sl.split():
+        sp = f"/Sessions/{sid}"
+        shell = int(ask(sp, "processId") or 0)
+        shell, fg, relay = tab_pids(shell, state_of(shell)[2], cmap)
+        tab = {
+            "title_local": ask(sp, "tabTitleFormat", 0),
+            "title_remote": ask(sp, "tabTitleFormat", 1),
+            "shown_title": ask(sp, "title", 1),
+            "profile": ask(sp, "profile"),
+            "cwd": cwd_of(shell) or HOME,
+            "active": sid == current,
+        }
+        if relay:
+            tab["live"] = True
+        ag = detect_agent(shell, fg, cmap)
+        if ag:
+            kind, sess, pid, argv = ag
+            tab.update(kind=kind, session_id=sess, cwd=cwd_of(pid) or tab["cwd"], argv=argv)
+            if kind == "codex":
+                codex.append({"pid": pid, "argv": argv, "cwd": tab["cwd"], "tab": tab, "text": lambda sp=sp: screen(sp)})
+        else:
+            tab["kind"] = "shell"
+        tabs.append(tab)
+    return wpath, tabs, codex
+
+
 def normalized(windows):
     # what matters for restore; ignores volatile fields
-    keys = ("title_local", "title_remote", "profile", "cwd", "active", "kind", "session_id")
-    return [[{k: t.get(k) for k in keys} for t in w["tabs"]] for w in windows]
+    keys = ("title_local", "title_remote", "profile", "cwd", "active", "kind", "session_id", "live")
+    return [[w.get("id"), [{k: t.get(k) for k in keys} for t in w["tabs"]]] for w in windows]
+
+
+def has_agents(win):
+    return any(t["kind"] != "shell" and t.get("session_id") for t in win["tabs"])
+
+
+def read_alive():
+    try:
+        with open(ALIVE) as f:
+            seen = json.load(f)
+        return seen if isinstance(seen, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def read_restored():
+    try:
+        with open(RESTORED) as f:
+            return json.load(f)["windows"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
+
+
+def reopened_as(win, restored):
+    """Id of the window that was opened last for this one, its own id when it was not restored."""
+    wid = win.get("id") or json.dumps([[t.get("title_local"), t.get("cwd")] for t in win["tabs"]])
+    for _ in range(100):
+        if wid not in restored:
+            break
+        wid = restored[wid]
+    return wid
+
+
+def mark_alive():
+    seen = read_alive()
+    seen.pop(boot_id(), None)
+    seen = dict(list(seen.items())[-4:])
+    seen[boot_id()] = int(time.time())
+    tmp = f"{ALIVE}.{os.getpid()}.tmp"
+    with open(tmp, "w") as f:
+        json.dump(seen, f)
+    os.replace(tmp, ALIVE)
+
+
+def stamp(snap):
+    return datetime.fromisoformat(snap["saved_at"]).timestamp()
+
+
+def closed_windows(snaps, chosen):
+    """[(closed_at, window)] that are gone from the chosen snapshot, last closed first.
+
+    Konsole windows are usually separate processes, so at shutdown (or after a crash) they disappear one
+    by one and the latest snapshot may hold only some of them. snaps are newest first."""
+    present = {w.get("id") for w in chosen["windows"]}
+    sessions = {t["session_id"] for w in chosen["windows"] for t in w["tabs"] if t.get("session_id")}
+    out, newer, restored = [], None, read_restored()
+    for _, s in snaps:
+        if s.get("boot_id") != chosen.get("boot_id") or stamp(s) > stamp(chosen):
+            continue
+        if newer is not None:
+            for w in s["windows"]:
+                wid = w.get("id")
+                if not wid or wid in present or reopened_as(w, restored) in present:
+                    continue
+                present.add(wid)
+                # tabs that were moved to another window are not lost
+                tabs = [t for t in w["tabs"] if t.get("session_id") not in sessions or not t.get("session_id")]
+                if has_agents({"tabs": tabs}) or not has_agents(w):
+                    out.append((stamp(newer), {**w, "tabs": tabs}))
+        # what was open later in any window has been restored or moved since
+        sessions |= {t["session_id"] for w in s["windows"] for t in w["tabs"] if t.get("session_id")}
+        newer = s
+    return out
+
+
+def lost_windows(snaps, chosen, now=None):
+    closed = closed_windows(snaps, chosen)
+    if not closed:
+        return []
+    if chosen.get("boot_id") != boot_id():
+        # an earlier boot: only what the shutdown closed, not what the user had closed before it
+        end = read_alive().get(chosen.get("boot_id"))
+        return [w for at, w in closed if end and end - at <= SHUTDOWN_GAP]
+    last = next((at for at, w in closed if has_agents(w)), closed[0][0])
+    if (now or time.time()) - last > REOPEN_WITHIN:
+        return []
+    return [w for at, w in closed if abs(last - at) <= 60]
+
+
+def before_shutdown(snaps, chosen):
+    """Windows of the chosen snapshot. At shutdown an agent may end before its window, and the last snapshot
+    then shows a shell: such a window is taken as it was up to SHUTDOWN_GAP before the end."""
+    wins, newer = list(chosen["windows"]), chosen
+    end = read_alive().get(chosen.get("boot_id"))
+    if not end or chosen.get("boot_id") == boot_id():
+        return wins
+    sessions = lambda w: {t["session_id"] for t in w["tabs"] if t.get("session_id")}
+    for _, s in snaps:
+        if s.get("boot_id") != chosen["boot_id"] or stamp(s) >= stamp(chosen):
+            continue
+        if end - stamp(newer) > SHUTDOWN_GAP:
+            break
+        for old in s["windows"]:
+            for i, w in enumerate(wins):
+                others = {x for o in wins if o is not w for x in sessions(o)}
+                if w.get("id") and w["id"] == old.get("id") and sessions(w) < sessions(old) and not sessions(old) & others:
+                    wins[i] = old
+        newer = s
+    return wins
 
 
 def agent_count(snap):
     return sum(1 for w in snap["windows"] for t in w["tabs"] if t["kind"] != "shell" and t.get("session_id"))
+
+
+def write_snapshot(snap, targets):
+    for target in targets:
+        tmp = target + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(snap, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, target)
 
 
 def cmd_save(_args):
@@ -403,27 +734,38 @@ def cmd_save(_args):
         return 0  # restore in progress — the half-built state must not become the latest snapshot
     if os.path.exists(HOLD):
         return 0  # a snapshot is pinned for the next restore
-    windows = take_snapshot()
+    windows = take_snapshot(geometry=True)
     if not windows:
         return 0  # Konsole is not running (shutdown / crash) — keep the last good snapshot
+    store(windows)
+    return 0
+
+
+def store(windows):
     os.makedirs(SNAPS, exist_ok=True)
-    snap = {"saved_at": datetime.now().isoformat(timespec="seconds"), "boot_id": boot_id(), "windows": windows}
-    try:
-        with open(CURRENT) as f:
-            prev = json.load(f)
-        if normalized(prev["windows"]) == normalized(windows) and prev.get("boot_id") == snap["boot_id"]:
-            return 0
-    except (OSError, ValueError, KeyError):
-        pass
-    path = os.path.join(SNAPS, datetime.now().strftime("%Y%m%d-%H%M%S") + ".json")
-    for target in (path, CURRENT):
-        tmp = target + ".tmp"
-        with open(tmp, "w") as f:
-            json.dump(snap, f, ensure_ascii=False, indent=1)
-        os.replace(tmp, target)
+    mark_alive()
+    prev = last_state()
+    known = {w.get("id"): w["geometry"] for w in prev.get("windows", []) if w.get("geometry")}
+    for w in windows:
+        if "geometry" not in w and w["id"] in known:
+            w["geometry"] = known[w["id"]]  # the title changed while it was being read
+    if prev and normalized(prev["windows"]) == normalized(windows) and prev.get("boot_id") == boot_id():
+        if any(w.get("geometry") != known.get(w["id"]) for w in windows):
+            # moving a window updates the latest snapshot, the history is kept for tabs
+            latest = sorted(glob.glob(os.path.join(SNAPS, "*.json")))[-1:]
+            for w, old in zip(windows, prev["windows"]):
+                old["geometry"] = w.get("geometry")
+            write_snapshot(prev, [*latest, CURRENT])
+        return
+    while True:
+        now = datetime.now()
+        path = os.path.join(SNAPS, now.strftime("%Y%m%d-%H%M%S") + ".json")
+        if not os.path.exists(path):
+            break
+        time.sleep(0.1)
+    write_snapshot({"saved_at": now.isoformat(timespec="seconds"), "boot_id": boot_id(), "windows": windows}, [path, CURRENT])
     for old in sorted(glob.glob(os.path.join(SNAPS, "*.json")))[:-KEEP]:
         os.remove(old)
-    return 0
 
 
 # ---------------------------------------------------------------- restore
@@ -432,18 +774,16 @@ def all_snapshots():
     for p in sorted(glob.glob(os.path.join(SNAPS, "*.json")), reverse=True):
         try:
             with open(p) as f:
-                out.append((p, json.load(f)))
-        except (OSError, ValueError):
-            pass
+                s = json.load(f)
+            stamp(s)
+            if all(isinstance(w["tabs"], list) for w in s["windows"]):
+                out.append((p, s))
+        except (OSError, ValueError, KeyError, TypeError):
+            pass   # damaged
     return out
 
 
-def running_sessions():
-    """Session ids already open in a tab of a live Konsole window."""
-    return {t["session_id"] for w in take_snapshot() for t in w["tabs"] if t.get("session_id")}
-
-
-AGENT_ENV = re.compile(r"^(CLAUDECODE|CLAUDE_CODE_.*|CLAUDE_PID|CLAUDE_EFFORT|AI_AGENT|CODEX_SANDBOX.*|CODEX_THREAD_ID|CODEX_CI)$")
+AGENT_ENV = re.compile(r"^(CLAUDECODE|CLAUDE_CODE_.*|CLAUDE_PID|CLAUDE_EFFORT|AI_AGENT|CODEX_SANDBOX.*|CODEX_THREAD_ID|CODEX_CI|KONSOLE_LIVE)$")
 
 
 def clean_env():
@@ -460,28 +800,75 @@ def wait_codex_lock_free(thread_id, timeout=20):
     log(f"codex thread {thread_id} is still locked by another process, resuming anyway")
 
 
-def tab_command(tab):
-    cd = f"cd -- {shlex.quote(tab['cwd'])}"
+def live_program():
+    here = os.path.join(os.path.dirname(os.path.realpath(__file__)), "konsole-live")
+    return here if os.access(here, os.X_OK) else None
+
+
+def agent_command(tab):
     if tab["kind"] == "claude" and tab.get("session_id"):
-        return f"{cd} && claude --resume {tab['session_id']}"
+        return f"claude --resume {tab['session_id']}"
     if tab["kind"] == "codex" and tab.get("session_id"):
-        return f"{cd} && codex resume {tab['session_id']}"
+        return f"codex resume {tab['session_id']}"
     if tab["kind"] == "codex":
-        return f"{cd} && codex resume"  # thread unknown: the session picker is better than an empty shell
-    return cd
+        return "codex resume"  # thread unknown: the session picker is better than an empty shell
+    return None
 
 
-def all_windows():
-    return {(s, w) for s in konsole_services() for w in windows_of(s)}
+def runs_shell(pid):
+    """Whether commands may be typed into a new tab: its profile may start ssh or an agent instead of a shell."""
+    argv = []
+    for _ in range(60):
+        argv = cmdline(pid)
+        if argv and os.path.basename(argv[0]) != "konsole":   # not started yet
+            break
+        time.sleep(0.05)
+    shells = {"zsh", "bash", "sh", "dash", "fish", "ksh", "tcsh", os.path.basename(os.environ.get("SHELL") or "sh")}
+    return bool(argv) and os.path.basename(argv[0]).lstrip("-") in shells \
+        and all(a.startswith("-") and a != "-c" for a in argv[1:])
 
 
-def open_window():
-    before = all_windows()
-    subprocess.Popen(["konsole"], start_new_session=True, env=clean_env(),
-                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    for _ in range(100):
+def tab_command(tab, live=False):
+    cwd, run = shlex.quote(tab["cwd"]), agent_command(tab)
+    prog = live_program() if live or tab.get("live") else None
+    if prog:
+        return f"exec {shlex.quote(prog)} --cwd {cwd}" + (f" --run {shlex.quote(run)}" if run else "")
+    return f"cd -- {cwd}" + (f" && {run}" if run else "")
+
+
+def all_windows(hung):
+    """Services that do not answer are added to hung and not asked again."""
+    out = set()
+    for svc in konsole_services():
+        if svc not in hung:
+            try:
+                out |= {(svc, w) for w in windows_of(svc)}
+            except subprocess.TimeoutExpired:
+                hung.add(svc)
+    return out
+
+
+def open_window(workdir=None):
+    old, before, hung = set(konsole_services()), None, set()
+    if "org.kde.konsole" in old:   # all windows in one process, the new one will be there as well
+        before = all_windows(hung)
+    cmd = ["konsole", *(["--workdir", workdir] if workdir else [])]
+    if os.environ.get("INVOCATION_ID"):
+        # started from a systemd unit: Konsole must not be stopped together with it
+        cmd = ["systemd-run", "--user", "--scope", "--quiet", "--collect", "--", *cmd]
+    proc = subprocess.Popen(cmd, start_new_session=True, env=clean_env(),
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    own = f"org.kde.konsole-{proc.pid}"
+    for i in range(100):
         time.sleep(0.2)
-        new = all_windows() - before
+        if own in konsole_services():
+            new = [(own, w) for w in windows_of(own)]
+        elif before is None:
+            # its own process under another number, or the first window of the single process
+            new = [n for n in sorted(all_windows(hung)) if n[0] not in old] \
+                if i > 25 or proc.poll() is not None or "org.kde.konsole" in konsole_services() else []
+        else:
+            new = sorted(all_windows(hung) - before)
         for svc, wpath in new:
             sl = q(svc, wpath, "sessionList")
             if sl:
@@ -489,17 +876,18 @@ def open_window():
     raise RuntimeError("new Konsole window did not appear on D-Bus")
 
 
-def restore_window(win, skip_ids, dry):
+def restore_window(win, skip_ids, dry, live=False):
+    """(number of tabs opened, id of the new window, its tabs)"""
     tabs = [t for t in win["tabs"] if not (t.get("session_id") and t["session_id"] in skip_ids)]
     skipped = len(win["tabs"]) - len(tabs)
     if skipped:
         log(f"skipping {skipped} tab(s) whose session is already running")
-    if not tabs:
-        return 0
+    if not tabs or (has_agents(win) and not has_agents({"tabs": tabs})):
+        return 0, None, []  # the agents of this window are all running: do not pile up its plain shells
     if dry:
         for t in tabs:
-            print(f"  [{t.get('title_local')}] {t['kind']} {t.get('profile')}: {tab_command(t)}")
-        return len(tabs)
+            print(f"  [{t.get('title_local')}] {t['kind']} {t.get('profile')}: {tab_command(t, live)}")
+        return len(tabs), None, []
     svc, wpath, first = open_window()
     active = None
     for i, t in enumerate(tabs):
@@ -514,13 +902,17 @@ def restore_window(win, skip_ids, dry):
             q(svc, sp, "setTabTitleFormat", 1, t["title_remote"])
         if t["kind"] == "codex" and t.get("session_id"):
             wait_codex_lock_free(t["session_id"])
-        q(svc, sp, "runCommand", tab_command(t))
+        if runs_shell(int(q(svc, sp, "processId") or 0)):
+            q(svc, sp, "runCommand", tab_command(t, live))
+        else:
+            log(f"tab {i + 1} '{t.get('title_local')}': its profile starts a program instead of a shell, nothing is typed into it")
         if t.get("active"):
             active = sid
-        log(f"restored tab {i + 1} '{t.get('title_local')}' -> {tab_command(t)}")
+        log(f"restored tab {i + 1} '{t.get('title_local')}' -> {tab_command(t, live)}")
     if active:
         q(svc, wpath, "setCurrentSession", active)
-    return len(tabs)
+    place_window(service_pid(svc), win.get("geometry"))
+    return len(tabs), window_id(svc, wpath), tabs
 
 
 def notify(msg):
@@ -529,8 +921,15 @@ def notify(msg):
 
 
 def cmd_restore(args):
+    os.makedirs(STATE, exist_ok=True)
     try:
-        return _restore(args)
+        with open(RESTORE_LOCK + "ed", "w") as f:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                log("another restore is running")   # both would open the same tabs
+                return 1
+            return _restore(args)
     except Exception as e:
         log(f"restore failed: {e}")
         if "--notify" in args:
@@ -545,7 +944,7 @@ def cmd_restore(args):
 
 
 def _restore(args):
-    auto, dry = "--auto" in args, "--dry-run" in args
+    auto, dry, live = "--auto" in args, "--dry-run" in args, "--live" in args
     snaps = all_snapshots()
     chosen = None
     if "--from" in args:
@@ -566,6 +965,8 @@ def _restore(args):
             if agent_count(s):
                 chosen = (p, s)
                 break
+            if not chosen and s["windows"]:
+                chosen = (p, s)   # shells only, when there is no snapshot with agents at all
     if not chosen:
         log("nothing to restore")
         return 0
@@ -582,22 +983,52 @@ def _restore(args):
         time.sleep(5)
 
     path, snap = chosen
+    windows = list(snap["windows"]) if "--from" in args else before_shutdown(snaps, snap)
+    if "--from" not in args:
+        lost = lost_windows(snaps, snap)
+        if lost:
+            log(f"adding {len(lost)} window(s) that closed before the snapshot was taken")
+            windows += lost
     log(f"restoring {path} (saved {snap['saved_at']}, {agent_count(snap)} agent tabs)")
-    skip = running_sessions()
-    restored = [0, 0]
+    running = take_snapshot()
+    skip = {t["session_id"] for w in running for t in w["tabs"] if t.get("session_id")}
+    there, known = {w["id"] for w in running}, read_restored()
+    last = last_state()
+    if last and time.time() - stamp(last) < 60:   # restored a moment ago, the agents are still starting
+        skip |= {t["session_id"] for w in last["windows"] if w.get("id") in there for t in w["tabs"] if t.get("session_id")}
+    opened, restored = {}, [0, 0, 0]
     os.makedirs(STATE, exist_ok=True)
     if not dry:
         open(RESTORE_LOCK, "w").close()
     try:
-        for win in snap["windows"]:
-            n = restore_window(win, skip, dry)
+        for win in windows:
+            if not has_agents(win) and reopened_as(win, known) in there:
+                restored[1] += len(win["tabs"])
+                continue  # plain shells have no session to tell that they are open already
+            try:
+                n, wid, tabs = restore_window(win, skip, dry, live)
+                if wid:
+                    known[reopened_as(win, known)] = wid
+                    opened[wid] = {"id": wid, "tabs": tabs, **({"geometry": win["geometry"]} if win.get("geometry") else {})}
+            except (RuntimeError, OSError, subprocess.SubprocessError) as e:
+                log(f"window failed: {e}")  # the other windows must still come back
+                restored[2] += 1
+                continue
             restored[0] += n
             restored[1] += len(win["tabs"]) - n
+        if opened:
+            # do not wait for the timer: a window may be lost before that. The agents are still starting,
+            # so the restored windows are written down as they are going to be.
+            write_snapshot({"windows": dict(list(known.items())[-KEEP:])}, [RESTORED])
+            store([w for w in take_snapshot(geometry=True) if w["id"] not in opened] + list(opened.values()))
     finally:
         if not dry:
             os.remove(RESTORE_LOCK)
     if not dry:
-        log(f"done: {restored[0]} tab(s) opened, {restored[1]} already running")
+        log(f"done: {restored[0]} tab(s) opened, {restored[1]} already running"
+            + (f", {restored[2]} window(s) failed" if restored[2] else ""))
+    if restored[2]:
+        return 1  # keep the pinned snapshot and let the next attempt open the rest
     if not dry and os.path.exists(HOLD):
         os.remove(HOLD)
     if auto and not dry:
