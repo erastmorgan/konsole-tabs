@@ -1,0 +1,402 @@
+#!/usr/bin/env python3
+"""Run a shell inside a Konsole tab so that konsole-web can mirror it byte for byte.
+
+  konsole-live [--cwd DIR] [--run COMMAND] [-- PROGRAM ARGS...]
+
+Konsole gives other programs only the plain text of a tab. This small PTY relay sits between Konsole
+and the shell: everything goes to Konsole unchanged and is also offered on a private unix socket
+($XDG_RUNTIME_DIR/konsole-live/<pid>.sock), together with the recent output. Use it as
+`exec konsole-live` in any tab. --run types a command into the new shell.
+
+Socket frames, both ways: 1 byte type, 4 bytes big-endian length, payload.
+  to the client:   S size "cols rows" | H recent output | O output
+  from the client: A attach (S, H and then O follow) | I input | X close the tab
+
+Processes: Konsole -> guard (the process of the tab) -> relay -> shell. Konsole takes a tab for busy
+when its foreground process group is not the tab's own process, and asks before closing it. So the
+relay stands in the group of the guard while the shell is idle and in its own while a program runs.
+"""
+import ctypes
+import errno
+import json
+import fcntl
+import os
+import pty
+import select
+import signal
+import socket
+import struct
+import sys
+import termios
+import time
+import tty
+
+KEEP = 2 * 1024 * 1024          # recent output kept for new clients
+CLIENT_MAX = 16 * 1024 * 1024   # a client that is this far behind is dropped
+
+
+def sock_dir():
+    return os.path.join(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}", "konsole-live")
+
+
+def frame(kind, data):
+    return kind + struct.pack(">I", len(data)) + data
+
+
+def get_size(fd):
+    try:
+        return struct.unpack("HHHH", fcntl.ioctl(fd, termios.TIOCGWINSZ, b"\0" * 8))
+    except OSError:
+        return (24, 80, 0, 0)
+
+
+def write_all(fd, data):
+    view = memoryview(data)
+    while view:
+        try:
+            view = view[os.write(fd, view):]
+        except BlockingIOError:
+            select.select([], [fd], [])
+
+
+class Client:
+    def __init__(self, sock):
+        self.sock, self.inp, self.out, self.attached, self.typed = sock, bytearray(), bytearray(), False, False
+
+
+class Relay:
+    def __init__(self, child, master, guard, tell):
+        self.child, self.master, self.guard, self.tell = child, master, guard, tell
+        self.group = os.getpgrp()
+        self.busy = False
+        self.recent = bytearray()
+        self.clients = {}
+        self.to_child = bytearray()
+        self.size = (24, 80, 0, 0)
+        self.place = None
+        self.path = os.path.join(sock_dir(), f"{guard}.sock")
+        os.makedirs(sock_dir(), mode=0o700, exist_ok=True)
+        try:
+            os.unlink(self.path)
+        except FileNotFoundError:
+            pass
+        self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        old = os.umask(0o177)
+        try:
+            self.listener.bind(self.path)
+        finally:
+            os.umask(old)
+        self.listener.listen(8)
+        self.listener.setblocking(False)
+        os.set_blocking(master, False)
+
+    def send(self, client, data):
+        client.out += data
+        if len(client.out) > CLIENT_MAX:
+            self.drop(client)
+
+    def drop(self, client):
+        self.clients.pop(client.sock.fileno(), None)
+        client.sock.close()
+
+    def resize(self):
+        size = get_size(0)
+        if size != self.size and size[0] and size[1]:
+            self.size = size
+            fcntl.ioctl(self.master, termios.TIOCSWINSZ, struct.pack("HHHH", *size))
+            self.broadcast(self.size_frame())
+
+    def broadcast(self, data):
+        for c in list(self.clients.values()):
+            if c.attached:
+                self.send(c, data)
+
+    def size_frame(self):
+        return frame(b"S", f"{self.size[1]} {self.size[0]}".encode())
+
+    def accept(self):
+        sock, _ = self.listener.accept()
+        sock.setblocking(False)
+        self.clients[sock.fileno()] = Client(sock)
+
+    def read_client(self, c):
+        """Returns True when the client asked to close the tab."""
+        try:
+            data = c.sock.recv(65536)
+        except BlockingIOError:
+            return False
+        except OSError:
+            data = b""
+        if not data:
+            self.drop(c)
+            return False
+        c.inp += data
+        while len(c.inp) >= 5:
+            size = struct.unpack(">I", c.inp[1:5])[0]
+            if size > CLIENT_MAX:
+                self.drop(c)
+                return False
+            if len(c.inp) < 5 + size:
+                break
+            kind, payload = c.inp[:1], c.inp[5:5 + size]
+            del c.inp[:5 + size]
+            if kind == b"I":
+                self.to_child += payload
+                c.typed = True
+            elif kind == b"A" and not c.attached:
+                c.attached = True
+                self.send(c, self.size_frame() + frame(b"H", bytes(self.recent)))
+            elif kind == b"X":
+                return True
+        return False
+
+    def follow(self):
+        """Konsole builds the tab title from the name and directory of the foreground process, and asks
+        before closing a busy tab: show it what goes on inside."""
+        try:
+            pid = os.tcgetpgrp(self.master)
+            busy = pid != self.child
+            if busy and not self.busy:
+                os.setpgid(0, 0)
+                os.tcsetpgrp(0, os.getpid())
+            elif self.busy and not busy:
+                os.tcsetpgrp(0, self.group)
+                os.setpgid(0, self.group)
+            self.busy = busy
+            with open(f"/proc/{pid}/comm", errors="replace") as f:
+                place = [os.readlink(f"/proc/{pid}/cwd"), f.read().strip()]
+            if place != self.place:
+                self.place = place
+                show_as(*place)
+                os.write(self.tell, json.dumps(place).encode() + b"\n")
+        except OSError:
+            pass  # between two programs
+
+    def run(self, wake):
+        last_follow, end_by = 0, None
+        ended = os.pidfd_open(self.child)
+        while True:
+            now = time.monotonic()
+            if now - last_follow > 1:
+                last_follow = now
+                self.follow()
+            full = len(self.to_child) >= 1 << 20   # the program does not read
+            rd = [self.master, self.listener, wake, ended, *(c.sock for c in self.clients.values() if not (full and c.typed))]
+            if not full:
+                rd.append(0)
+            wr = [c.sock for c in self.clients.values() if c.out]
+            if self.to_child:
+                wr.append(self.master)
+            r, w, _ = select.select(rd, wr, [], 1)
+            if wake in r:
+                sigs = os.read(wake, 256)
+                if signal.SIGHUP in sigs or signal.SIGTERM in sigs:
+                    return False
+                self.resize()
+            if ended in r:
+                end_by = end_by or now + 2
+                if now > end_by:
+                    return True  # something in the background keeps printing
+            if self.master in r or ended in r:
+                try:
+                    data = os.read(self.master, 65536)
+                except BlockingIOError:
+                    if ended in r:
+                        return True  # all is shown; programs left in the background do not keep the tab
+                    data = None
+                except OSError as e:
+                    if e.errno != errno.EIO:
+                        raise
+                    return True  # the shell and everything in its terminal are gone
+                if data == b"":
+                    return True
+                if data:
+                    write_all(1, data)
+                    self.recent += data
+                    if len(self.recent) > KEEP * 5 // 4:
+                        cut = self.recent.find(b"\n", len(self.recent) - KEEP)
+                        del self.recent[:cut + 1 if cut >= 0 else len(self.recent) - KEEP]
+                    self.broadcast(frame(b"O", data))
+            if 0 in r:
+                try:
+                    data = os.read(0, 65536)
+                except OSError:
+                    data = b""
+                if data:
+                    self.to_child += data
+                else:
+                    return False  # Konsole closed the terminal
+            if self.master in w and self.to_child:
+                try:
+                    del self.to_child[:os.write(self.master, self.to_child)]
+                except BlockingIOError:
+                    pass
+                except OSError:
+                    self.to_child.clear()
+            for c in list(self.clients.values()):
+                if c.sock in w and c.out:
+                    try:
+                        del c.out[:c.sock.send(c.out)]
+                    except BlockingIOError:
+                        pass
+                    except OSError:
+                        c.out.clear()  # gone, but its last input may still be waiting below
+                if c.sock in r and self.read_client(c):
+                    return False
+            if self.listener in r:
+                try:
+                    self.accept()
+                except OSError:
+                    pass  # the client is gone already
+
+    def close(self):
+        try:
+            os.unlink(self.path)
+        except OSError:
+            pass
+
+
+def show_as(cwd, name):
+    try:
+        os.chdir(cwd)
+    except OSError:
+        pass
+    ctypes.CDLL(None).prctl(15, ctypes.c_char_p(name.encode()), 0, 0, 0)  # PR_SET_NAME
+
+
+def parse(argv):
+    cwd = run = None
+    while argv and argv[0] != "--":
+        if argv[0] == "--cwd" and len(argv) > 1:
+            cwd, argv = argv[1], argv[2:]
+        elif argv[0] == "--run" and len(argv) > 1:
+            run, argv = argv[1], argv[2:]
+        else:
+            print(__doc__)
+            sys.exit(0 if argv[0] in ("-h", "--help") else 2)
+    return cwd, run, argv[1:] or [os.environ.get("SHELL") or "/bin/sh"]
+
+
+def run_program(prog):
+    for s in (signal.SIGPIPE, signal.SIGXFSZ, signal.SIGTTOU):  # Python ignores the first two, and that is inherited
+        signal.signal(s, signal.SIG_DFL)
+    try:
+        os.execvp(prog[0], prog)
+    except OSError as e:
+        print(f"konsole-live: {prog[0]}: {e}", file=sys.stderr)
+        os._exit(127)
+
+
+def wake_pipe(signals):
+    r, w = os.pipe()
+    os.set_blocking(r, False)
+    os.set_blocking(w, False)
+    signal.set_wakeup_fd(w, warn_on_full_buffer=False)
+    for s in signals:
+        signal.signal(s, lambda *_: None)
+    return r
+
+
+def relay_main(run, prog, guard, tell):
+    """Returns the exit code of the shell."""
+    saved = termios.tcgetattr(0)
+    size = get_size(0)
+    wake = wake_pipe((signal.SIGWINCH, signal.SIGHUP, signal.SIGTERM))
+    signal.signal(signal.SIGTTOU, signal.SIG_IGN)  # needed to change the foreground group
+    child, master = pty.fork()
+    if child == 0:
+        signal.set_wakeup_fd(-1)
+        for s in (signal.SIGWINCH, signal.SIGHUP, signal.SIGTERM):
+            signal.signal(s, signal.SIG_DFL)
+        termios.tcsetattr(0, termios.TCSANOW, saved)  # iutf8, erase and the rest, as Konsole has set them
+        if size[0] and size[1]:
+            fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", *size))
+        os.environ["KONSOLE_LIVE"] = os.ttyname(0)
+        run_program(prog)
+
+    relay, code = None, 0
+    try:
+        relay = Relay(child, master, guard, tell)
+        tty.setraw(0, termios.TCSADRAIN)  # keep what was typed ahead
+        relay.resize()
+        if run:
+            relay.to_child += run.encode() + b"\r"
+        ended = relay.run(wake)
+        if not ended:
+            for kill, pid in ((os.killpg, os.tcgetpgrp(master)), (os.kill, child)):
+                try:
+                    kill(pid, signal.SIGHUP)
+                except OSError:
+                    pass
+        os.close(master)  # hangs up whatever is left in the inner terminal
+        if ended:
+            code = os.waitstatus_to_exitcode(os.waitpid(child, 0)[1])
+    finally:
+        if relay:
+            relay.close()
+        try:
+            termios.tcsetattr(0, termios.TCSADRAIN, saved)
+        except (OSError, termios.error):
+            pass
+    # Konsole keeps a tab open when its program dies from a signal
+    return code if code >= 0 else 128 - code
+
+
+def main():
+    cwd, run, prog = parse(sys.argv[1:])
+    if cwd:
+        try:
+            os.chdir(cwd)
+        except OSError as e:
+            print(f"konsole-live: {e}", file=sys.stderr)
+    # a Konsole started from such a tab inherits the variable, but has terminals of its own
+    if not (os.isatty(0) and os.isatty(1)) or os.environ.get("KONSOLE_LIVE") == os.ttyname(0):
+        run_program(prog)
+
+    guard = os.getpid()
+    listen, tell = os.pipe()
+    relay = os.fork()
+    if relay == 0:
+        os.close(listen)
+        try:
+            code = relay_main(run, prog, guard, tell)
+        except BaseException as e:
+            print(f"konsole-live: {e!r}\r", file=sys.stderr)
+            code = 1
+        os._exit(code)
+
+    # the guard: passes on the hang-up, shows the title, returns the exit code
+    os.close(tell)
+    wake = wake_pipe((signal.SIGHUP, signal.SIGTERM))
+    signal.signal(signal.SIGWINCH, signal.SIG_IGN)
+    buf, open_fds = b"", [wake, listen]
+    while listen in open_fds:
+        r = select.select(open_fds, [], [])[0]
+        if wake in r:
+            for s in os.read(wake, 256):
+                try:
+                    os.kill(relay, s)
+                except OSError:
+                    pass
+        if listen in r:
+            data = os.read(listen, 65536)
+            if not data:
+                break  # the relay has ended
+            *lines, buf = (buf + data).split(b"\n")
+            if lines:
+                show_as(*json.loads(lines[-1]))
+    code = os.waitstatus_to_exitcode(os.waitpid(relay, 0)[1])
+    if code < 0:
+        # the relay was killed: give the terminal back in a usable state
+        signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+        try:
+            os.tcsetpgrp(0, os.getpgrp())
+            os.unlink(os.path.join(sock_dir(), f"{guard}.sock"))
+        except OSError:
+            pass
+        code = 128 - code
+    sys.exit(code)
+
+
+if __name__ == "__main__":
+    main()
