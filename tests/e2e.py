@@ -54,6 +54,11 @@ def text(svc, sid):
     return kt.q(svc, f"/Sessions/{sid}", "getAllDisplayedText", "true") or ""
 
 
+def make_claude():
+    if not os.path.exists(kt.HOME + "/bin/claude"):
+        subprocess.run(["cc", "-o", kt.HOME + "/bin/claude", f"{REPO}/tests/claude.c"], check=True)
+
+
 class Browser:
     """The WebSocket side of the page."""
 
@@ -269,6 +274,61 @@ class Web(unittest.TestCase):
         self.assertIn("error", b.do("new_tab", svc=svc, win=win))
         self.assertIn("error", b.do("new_window", cwd="/no/such"))
 
+
+    def test_open_tab_goes_live(self):
+        r, b = self.window(), self.b
+        svc, w = r["svc"], f"/Windows/{r['win']}"
+        make_claude()
+        os.makedirs(kt.HOME + "/.claude/projects/p", exist_ok=True)
+        known, unknown = SID % 8, SID % 9
+        open(kt.HOME + f"/.claude/projects/p/{known}.jsonl", "w").close()
+
+        def tab(command=None, program=None):
+            sid = int(kt.q(svc, w, "newSession", "", "/usr"))
+            if command:
+                kt.runs_shell(int(kt.q(svc, f"/Sessions/{sid}", "processId")))
+                kt.q(svc, f"/Sessions/{sid}", "runCommand", command)
+            b.wait("tab", lambda: (b.session(svc, sid) or {}).get("program") == (program or "zsh"))
+            return sid
+        plain = tab()
+        b.ok("go_live", **b.tab(svc, plain))
+        b.wait("shell is live", lambda: b.session(svc, plain)["live"] and b.session(svc, plain)["cwd"] == "/usr")
+
+        sleeper = tab("sleep 60", "sleep")
+        self.assertIn("sleep", b.do("go_live", **b.tab(svc, sleeper))["error"])
+
+        nameless = tab(f"claude --resume {unknown}", "claude")   # no such conversation on the disk
+        until("screen", lambda: "auto mode" in text(svc, nameless))
+        self.assertIn("error", b.do("go_live", **b.tab(svc, nameless)))
+        self.assertEqual(b.session(svc, nameless)["program"], "claude")
+
+        agent = tab(f"cd /etc && claude --resume {known}", "claude")
+        kt.q(svc, f"/Sessions/{agent}", "setTabTitleFormat", 0, "Имя")
+        until("screen", lambda: "auto mode" in text(svc, agent))
+        pid = next(int(p) for p in os.listdir("/proc") if p.isdigit() and kt.cmdline(p)[-1:] == [known] and kt.is_claude(kt.cmdline(p)))
+        kt.q(svc, f"/Sessions/{agent}", "sendText", "~")
+        until("works", lambda: "esc to interrupt" in text(svc, agent))
+        self.assertIn("работает", b.do("go_live", **b.tab(svc, agent))["error"])
+        self.assertEqual(kt.cmdline(pid)[-1], known)
+        kt.q(svc, f"/Sessions/{agent}", "sendText", "~")
+        until("free", lambda: "esc to interrupt" not in text(svc, agent))
+        b.ok("go_live", **b.tab(svc, agent))
+        b.wait("agent is live", lambda: (lambda s: s["live"] and s["agent"] == "claude" and s["cwd"] == "/etc")(b.session(svc, agent)))
+        self.assertFalse(kt.cmdline(pid))
+        self.assertEqual(b.session(svc, agent)["title"], "Имя")
+        self.assertEqual(1, sum(kt.cmdline(p)[-2:] == ["--resume", known] and kt.is_claude(kt.cmdline(p)) for p in os.listdir("/proc") if p.isdigit()))
+        b.ok("go_live", **b.tab(svc, agent))   # again: nothing happens
+        b.ok("close_window", svc=svc, win=r["win"])
+
+    def test_agent_that_asks_is_left_alone(self):
+        web, line = load("konsole-web"), "─" * 30
+        free = ["● ответ", "", line, "❯\xa0", line, "  ⏵⏵ auto mode on"]
+        self.assertTrue(web.waits_for_input("claude", free))
+        self.assertFalse(web.waits_for_input("claude", ["✻ Думаю… (12s · ↓ 1k tokens)", *free]))
+        self.assertFalse(web.waits_for_input("claude", [line, " Можно выполнить команду?", " ❯ 1. Да", "   2. Нет"]))
+        self.assertTrue(web.waits_for_input("codex", ["• ответ", "", "› Напиши", "", "  модель · каталог"]))
+        self.assertFalse(web.waits_for_input("codex", ["Можно?", "› 1. Да", "  2. Нет"]))
+        self.assertFalse(web.waits_for_input("codex", ["• Working (3s • esc to interrupt)", "", "› Напиши"]))
 
     def test_changes_made_in_konsole_are_seen_soon(self):
         r, b = self.window(), self.b
@@ -621,10 +681,7 @@ class Restore(unittest.TestCase):
         os.makedirs(kt.HOME + "/bin", exist_ok=True)
         for i in range(1, 7):
             open(kt.HOME + f"/.claude/projects/p/{SID % i}.jsonl", "w").close()
-        if not os.path.exists(kt.HOME + "/bin/claude"):
-            with open(kt.HOME + "/bin/claude.c", "w") as f:
-                f.write("#include <unistd.h>\nint main(void){for(;;)pause();}\n")
-            subprocess.run(["cc", "-o", kt.HOME + "/bin/claude", kt.HOME + "/bin/claude.c"], check=True)
+        make_claude()
 
     tearDown = lambda self: close_all()
 

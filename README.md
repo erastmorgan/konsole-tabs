@@ -120,8 +120,11 @@ There are two kinds of tabs:
 - **Full mirror** (filled dot): colours, cursor, mouse and recent output. Konsole does not give this to
   other programs, so such a tab runs its shell through `konsole-live`, a small relay. Windows, tabs and
   splits opened from the page use it; in any other tab run `exec konsole-live`.
-- **Text** (empty dot): any other tab. Konsole gives only its visible text, so there are no colours, no
-  cursor and no earlier output; typing works.
+- **Text** (empty dot): any other tab. Konsole gives only its visible text, without colours, cursor and
+  earlier output; typing works. The page guesses the input field, the cursor and the main colours of Claude
+  Code and Codex from the text. "Включить полный режим" above the terminal makes the tab a full mirror: a free
+  agent is ended and resumed with the same conversation (its background tasks end, options such as `--model`
+  are not repeated); an agent that works or asks something is left alone. The menu of a window does it for all tabs.
 
 The size in characters is always that of the Konsole window; the page scales the font. Konsole's own
 settings dialogs, profile editor and menus are not part of the page.

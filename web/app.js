@@ -97,6 +97,48 @@ function receive(m) {
 // ---------------------------------------------------------------- terminals
 const family = () => `"${look.font}", "Hack", Menlo, Consolas, monospace`;
 
+// Konsole gives a tab of the text mode without colours and cursor. The parts of an agent's screen are
+// recognised by their look, so this is an approximation. Returns the lines and where the input is.
+function decorate(lines, agent) {
+  const out = lines.map(l => l.replace(/[\x00-\x1f\x7f-\x9f]/g, " ")), bg = Array(lines.length).fill(""), last = out.findLastIndex(l => l.trim());
+  if (!agent) return {out, bg, row: last};
+  const light = parseInt((look.theme.background || "#000000").slice(1, 3), 16) > 128;
+  const field = light ? "\x1b[48;5;254m" : "\x1b[48;5;237m", said = light ? "\x1b[48;5;255m" : "\x1b[48;5;236m";
+  const paint = (i, sgr) => { out[i] = `\x1b[${sgr}m${out[i]}\x1b[22;39m`; };
+  let row = -1, from = -1, to = -1;
+  const rule = i => /^─{10}/.test(out[i]);
+  if (agent === "claude") {
+    for (let i = last; i > Math.max(0, last - 40) && from < 0; i--) if (rule(i)) { if (to < 0) to = i; else from = i; }
+    if (from >= 0 && /^[❯>!]/.test(out[from + 1])) for (row = to - 1; row > from + 1 && !out[row].trim(); row--);
+    else from = to = -1;
+  } else {
+    const at = out.findLastIndex(l => l.startsWith("›"));
+    if (at >= 0 && last - at < 20) {
+      from = at - 1;
+      for (to = at + 1; to < last && out[to].trim(); to++);
+      row = to - 1;
+    }
+  }
+  let mine = false;
+  for (let i = 0; i <= last; i++) {
+    const l = out[i];
+    if (from >= 0 && i >= from && i <= to) {
+      if (rule(i)) paint(i, "1;36"); else { bg[i] = field; paint(i, "1;39"); }
+      continue;
+    }
+    if (to >= 0 && i > to) { paint(i, "2"); continue; }
+    mine = /^[❯›] \S/.test(l) || mine && /^ {2}\S/.test(l);
+    if (mine) { bg[i] = said; paint(i, "1;39"); }
+    else if (/^\s+\d+ \+/.test(l)) paint(i, "32");
+    else if (/^\s+\d+ -/.test(l)) paint(i, "31");
+    else if (/^\s*(⚠|■|✗|✘|Error\b)/.test(l)) paint(i, "33");
+    else if (/^\S .*…/.test(l) && !/^[●•⏺]/.test(l)) paint(i, "33");
+    else if (/^\s*[⎿※│└✻]/.test(l) && !/│.*│/.test(l)) paint(i, "2");
+    else out[i] = l.replace(/^[●•⏺]/, "\x1b[1;32m$&\x1b[22;39m").replace(/https?:\/\/[^\s)»>]+/g, "\x1b[34m$&\x1b[39m");
+  }
+  return {out, bg, row};
+}
+
 class Pane {
   constructor(svc, sid) {
     Object.assign(this, {svc, sid, used: Date.now(), lines: null, cols: 80, rows: 24, ch: 0});
@@ -192,19 +234,44 @@ class Pane {
   paint(lines) {
     const old = this.lines, rows = this.rows;
     this.lines = lines;
-    const shell = this.info?.agent || /^(zsh|bash|fish)$/.test(this.info?.program || "");
+    const agent = this.info?.agent, shell = agent || /^(zsh|bash|fish)$/.test(this.info?.program || "");
+    const {out: text, bg, row} = decorate(lines.slice(0, rows), agent);
+    if (lines[row] !== this.typedLine && !this.moved) this.left = 0;
+    if (lines[row] !== this.typedLine) this.moved = false;
+    this.typedLine = lines[row];
     let out = `\x1b[?25l\x1b[?7l\x1b[?2004${shell ? "h" : "l"}`;
     const k = old ? shift(old, lines) : 0;
     if (k) out += `\x1b[${rows};1H` + "\n".repeat(k);
-    for (let i = 0; i < rows; i++) out += `\x1b[${i + 1};1H\x1b[2K` + (lines[i] || "").replace(/[\x00-\x1f\x7f-\x9f]/g, " ");
+    for (let i = 0; i < rows; i++) out += `\x1b[${i + 1};1H\x1b[0m${bg[i] || ""}\x1b[2K` + (text[i] || "") + "\x1b[0m";
+    if (shell && row >= 0) {   // the cursor stands after the typed text: this text once more, and it is there by itself
+      const line = lines[row], typed = agent ? line.replace(/\s+$/, "") : line, start = agent ? 2 : 0;
+      const hint = agent === "codex" && !this.typed || agent === "claude" && /^❯\s(Try "|Press )/.test(line);
+      const body = hint ? line.slice(0, 2) : typed.padEnd(start), left = Math.min(this.left || 0, Math.max(0, [...body].length - start));
+      const colour = agent ? (bg[row] || "") + "\x1b[1;39m" : "";
+      out += `\x1b[${row + 1};1H${colour}${body.replace(/[\x00-\x1f\x7f-\x9f]/g, " ")}\x1b[0m` + (left ? `\x1b[${left}D` : "") + "\x1b[?25h";
+    }
     this.term.write(out);
   }
 
   input(bytes, raw) {
     if (raw === "\x1b[I" || raw === "\x1b[O") return;
+    if (!this.live && this.lines) this.follow(raw);
     const w = casting && windows?.find(w => winKey(w) === casting && w.svc === this.svc && w.sessions[this.sid]);
     const ok = w ? send({t: "cast", svc: w.svc, win: w.id, d: b64(bytes)}) : send({t: "in", ch: this.ch, d: b64(bytes)});
     if (!ok || !this.ch) toast("Нет связи: ввод не отправлен");
+  }
+
+  // Text mode: Konsole does not tell where the cursor is, so the arrows are counted here
+  follow(raw) {
+    if (raw === "\r" || raw === "\x03" || raw === "\x15") { this.typed = false; this.left = 0; return; }
+    if (/^[^\x00-\x1f\x7f]/.test(raw) || raw.startsWith("\x1b[200~")) this.typed = true;
+    const left = this.left || 0;
+    if (/^\x1b[[O]D$/.test(raw)) this.left = left + 1;
+    else if (/^\x1b[[O]C$/.test(raw)) this.left = Math.max(0, left - 1);
+    else if (/^(\x01|\x1b[[O]H)$/.test(raw)) this.left = 1e4;
+    else if (/^(\x05|\x1b[[O]F)$/.test(raw)) this.left = 0;
+    else { this.moved = left > 0 && !raw.startsWith("\x1b"); return; }
+    this.paint(this.lines);
   }
 
   key(e) {
@@ -332,8 +399,9 @@ function render() {
     store.set("active", active);
   }
   $("title").textContent = s ? s.title : "";
-  $("mode").textContent = s ? (s.live ? "" : "текст без цвета") : "";
-  $("mode").title = s && !s.live ? "Konsole отдаёт содержимое этой вкладки только текстом. Полный режим работает в новых вкладках." : "";
+  $("mode").hidden = !s || s.live || !canLive;
+  $("mode").textContent = "Включить полный режим";
+  $("mode").title = "Konsole отдаёт содержимое этой вкладки только текстом, цвета и курсор показаны приблизительно. В полном режиме они точные.";
   document.title = s ? s.title + " — Konsole" : "Konsole";
   for (const id of ["cast", "split-side", "split-down", "find", "smaller", "fit", "larger", "more"]) $(id).disabled = !s;
   $("cast").classList.toggle("on", !!casting && !!here && casting === winKey(here.w));
@@ -487,6 +555,25 @@ async function closeWindow(w) {
     run("close_window", {svc: w.svc, win: w.id});
 }
 
+const LIVE_NOTE = "Агент во вкладке будет закрыт и сразу продолжит тот же разговор. Недописанное сообщение и фоновые задачи агента пропадут, а параметры запуска вроде --model вернутся к обычным.";
+
+async function goLive(w, sid) {
+  const s = w.sessions[sid];
+  if (s.agent && !await ask("Включить полный режим?", [], "Включить", LIVE_NOTE + " Займёт несколько секунд.")) return;
+  await run("go_live", at(w, sid));
+}
+
+async function goLiveAll(w) {
+  const list = Object.keys(w.sessions).map(Number).filter(sid => !w.sessions[sid].live);
+  if (!await ask("Полный режим для всех вкладок?", [], "Включить", `Вкладок: ${list.length}. ${LIVE_NOTE} Вкладки, где агент работает или ждёт ответа, останутся как есть.`)) return;
+  let done = 0;
+  for (const sid of list) {
+    toast(`Полный режим: ${done} из ${list.length}…`);
+    try { await call("go_live", at(w, sid)); done++; } catch { /* busy tabs stay */ }
+  }
+  toast(`Полный режим включён: ${done} из ${list.length}` + (done < list.length ? ". Остальные сейчас заняты" : ""));
+}
+
 async function restore() {
   const list = await run("snapshots");
   if (!list) return;
@@ -555,6 +642,7 @@ function tabMenu(e, w, sid) {
     ...(w.profiles.length > 1 ? w.profiles.map(p => [(p === s.profile ? "✓ " : "") + `Профиль: ${p}`, () => run("profile", {...here, profile: p})]) : []),
     [(casting === winKey(w) ? "✓ " : "") + "Вводить во все вкладки окна", () => { select(w.svc, sid); toggleCast(); }],
     null,
+    ...(s.live || !canLive ? [] : [["Включить полный режим…", () => goLive(w, sid)]]),
     ["Сохранить вывод в файл", () => { select(w.svc, sid); setTimeout(saveOutput, 600); }],
     ...(t.ids.length > 1 ? [["Закрыть панель", () => closeTab(w, [sid])]] : []),
     ["Закрыть вкладку", () => closeTab(w, t.ids)],
@@ -562,7 +650,8 @@ function tabMenu(e, w, sid) {
 }
 
 function windowMenu(e, w) {
-  openMenu(e, [["Новая вкладка…", () => newTab(w)], ["Закрыть окно", () => closeWindow(w)]]);
+  const plain = Object.values(w.sessions).some(s => !s.live) && canLive;
+  openMenu(e, [["Новая вкладка…", () => newTab(w)], ...(plain ? [["Полный режим для всех вкладок…", () => goLiveAll(w)]] : []), ["Закрыть окно", () => closeWindow(w)]]);
 }
 
 function ask(title, fields, action, text = "", danger = false) {
@@ -659,6 +748,7 @@ async function toggleCast() {
   refocus();
 }
 $("cast").onclick = toggleCast;
+$("mode").onclick = () => { const t = find(active); if (t) goLive(t.w, active.sid); };
 $("search").onsubmit = e => { e.preventDefault(); search(false); };
 $("prev").onclick = () => search(true);
 $("search-close").onclick = () => { $("search").hidden = true; current()?.finder.clearDecorations(); current()?.term.focus(); };

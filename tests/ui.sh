@@ -9,6 +9,9 @@ while :; do   # as systemd does it
 done &
 server=$!
 for _ in {1..50}; do curl -s -o /dev/null "http://127.0.0.1:$port/login" && break; sleep 0.2; done
+mkdir -p "$HOME/bin" "$HOME/.claude/projects/p"
+cc -o "$HOME/bin/claude" tests/claude.c
+touch "$HOME/.claude/projects/p/00000000-0000-4000-8000-000000000001.jsonl"
 node tests/ui.mjs "$(python3 -B konsole-web url --port "$port")" "$1"
 code=$?
 grep -v 'sign-in link' "$HOME/server.log"

@@ -484,6 +484,60 @@ def act_close_window(a):
     close_sessions(svc, {int(s): int(K.ses(svc, s, "processId")) for s in K.win(svc, wid, "sessionList")})
 
 
+WORKING = re.compile(r"esc to interrupt|…\s*\(\d+")
+
+
+def waits_for_input(agent, screen):
+    """An agent that neither works nor asks something: its input field is on the screen."""
+    last = [x.strip() for x in screen if x.strip()][-14:]
+    if any(WORKING.search(x) for x in last):
+        return False
+    if agent == "claude":   # the field is between two lines, a question or a menu is not
+        lines = [i for i, x in enumerate(last) if x.startswith("─" * 10)]
+        return len(lines) >= 2 and last[lines[-2] + 1][:1] in ("❯", ">", "!")
+    return any(x.startswith("›") for x in last[-6:]) and not any(re.match(r"›\s*\d+\.", x) for x in last)
+
+
+def act_go_live(a):
+    """Moves an open tab to konsole-live. A running program cannot be moved, so an agent is ended and resumed."""
+    svc, sid = target(a)
+    shell = a["pid"]
+    if kt.live_socket(shell):
+        return
+    if not kt.live_program() or not kt.runs_shell(shell):
+        raise UserError("эту вкладку нельзя перевести: в ней запущена не оболочка")
+    cmap, fg = kt.children_map(), kt.state_of(shell)[2]
+    tab = {"kind": "shell", "cwd": kt.cwd_of(shell) or kt.HOME}
+    if fg != shell:
+        found = kt.detect_agent(shell, fg, cmap)
+        if not found:
+            raise UserError(f"во вкладке работает {comm(fg)}: сначала завершите программу")
+        kind, session, pid, _ = found
+        if not waits_for_input(kind, [str(x) for x in K.ses(svc, sid, "getAllDisplayedTextList", dbus.Boolean(False))]):
+            raise UserError("агент работает или ждёт ответа: дождитесь, пока он освободится")
+        if kind == "codex":
+            kt.take_snapshot()   # finds out which thread belongs to which process
+            try:
+                with open(kt.CODEX_MAP) as f:
+                    session = json.load(f).get(f"{pid}:{int(kt.start_time(pid))}", {}).get("thread")
+            except (OSError, ValueError):
+                session = None
+        if not session:
+            raise UserError("не удалось узнать, какой разговор открыт во вкладке, она оставлена как есть")
+        tab.update(kind=kind, session_id=session, cwd=kt.cwd_of(pid) or tab["cwd"])
+        os.kill(pid, signal.SIGTERM)
+        end = time.monotonic() + 15
+        while kt.state_of(shell)[2] != shell or kt.state_of(pid)[0] not in ("", "Z"):
+            if time.monotonic() > end:
+                raise UserError("агент не завершился, вкладка оставлена как есть")
+            time.sleep(0.1)
+        if kind == "codex":
+            kt.wait_codex_lock_free(session)
+        time.sleep(0.3)   # the shell draws its prompt
+    K.ses(svc, sid, "sendText", "\x15")
+    K.ses(svc, sid, "runCommand", kt.tab_command(tab, live=True))
+
+
 def act_snapshots(_a):
     bid = kt.boot_id()
     return [{"file": os.path.basename(p), "saved": s["saved_at"], "thisBoot": s.get("boot_id") == bid,

@@ -142,6 +142,39 @@ try {
   await click(`"#dialog-form [value=ok]"`);
   await until("closed", `!find({svc: ${JSON.stringify(svc)}, sid: ${sid}})`);
 
+  // an agent in the text mode: its input field, colours and a cursor; then the full mode
+  const ag = q(svc, "/Windows/1", "newSession", "", "/usr");
+  await until("tab for the agent", `!!document.querySelector('[data-id="${svc}#1${ag}"]')`);
+  await click(`'[data-id="${svc}#1${ag}"]'`);
+  await until("its prompt", `active.sid === ${ag} && ${SCREEN}.trim().length > 1`);
+  await type("claude --resume 00000000-0000-4000-8000-000000000001\r");
+  await until("the agent is recognised", `find(active).w.sessions[${ag}].agent === "claude" && ${has("auto mode")}`);
+  await type("abcd");
+  await until("typed", has("abcd"));
+  await sleep(300);
+  const cell = (row, col) => js(`(() => { const c = current().term.buffer.active.getLine(${row}).getCell(${col}); return {fg: c.isFgDefault() ? "" : c.getFgColor(), bg: c.isBgDefault() ? "" : c.getBgColor(), bold: !!c.isBold(), dim: !!c.isDim()}; })()`);
+  const cur = () => js(`(() => { const t = current().term, b = t.buffer.active; return [b.cursorY, b.cursorX, !t._core.coreService.isCursorHidden].join(); })()`);
+  check("the cursor is after the typed text", await cur() === "9,6,true", await cur());
+  await press("ArrowLeft", "ArrowLeft", 37);
+  await sleep(300);
+  check("the cursor follows the arrows", await cur() === "9,5,true", await cur());
+  const [edge, inside, far, note2, plus, minus, plainText] = [await cell(8, 0), await cell(9, 3), await cell(9, 60), await cell(4, 5), await cell(5, 8), await cell(6, 8), await cell(2, 4)];
+  check("the input field stands out", edge.bold && edge.fg === 6 && inside.bg !== "" && far.bg === inside.bg && plainText.bg === "", JSON.stringify([edge, inside, far, plainText]));
+  check("colours of the agent's text", note2.dim && plus.fg === 2 && minus.fg === 1, JSON.stringify([note2, plus, minus]));
+  await shot("agent-text");
+  check("the full mode is offered", !(await js(`document.getElementById("mode").hidden`)));
+  await click(`"#mode"`);
+  await until("question", `document.getElementById("dialog").open`);
+  await shot("go-live");
+  await click(`"#dialog-form [value=ok]"`);
+  await until("the full mode is on", `find(active).w.sessions[${ag}].live && find(active).w.sessions[${ag}].agent === "claude" && ${has("auto mode")}`);
+  check("the offer is gone", await js(`document.getElementById("mode").hidden`));
+  await shot("agent-live");
+  await click(`".tab.on .x"`);
+  await until("question", `document.getElementById("dialog").open`);
+  await click(`"#dialog-form [value=ok]"`);
+  await until("agent closed", `!find({svc: ${JSON.stringify(svc)}, sid: ${ag}})`);
+
   // open and close ten times
   for (let i = 0; i < 10; i++) {
     const count = await js("allTabs().length");
