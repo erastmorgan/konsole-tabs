@@ -428,12 +428,14 @@ class Pane {
     }
     if (this.term.options.fontSize !== size) this.term.options.fontSize = size;
     const narrow = !this.live && (cols < tabCols || (zoom || phone) && room4 < tabRows) ? cols : 0;
-    if (narrow) rows = room4;
+    const real = Math.ceil((this.term._core?._charSizeService?.height || size * h) * dpr);   // of a line, now that the font is set
+    const pageRows = Math.max(4, Math.floor(height * dpr / real));
+    if (narrow) rows = pageRows;
     // a page higher than the Konsole window: the lines move apart down to the bottom instead of leaving it empty
-    const spread = narrow ? 1 : Math.max(1, Math.min(1.7, (Math.floor(height / rows * dpr) + 0.01) / Math.ceil((this.term._core?._charSizeService?.height || size * h) * dpr)));
+    const spread = narrow ? 1 : Math.max(1, Math.min(1.7, (Math.floor(height / rows * dpr) + 0.01) / real));
     if (this.term.options.lineHeight !== spread) this.term.options.lineHeight = spread;
-    if (narrow !== this.narrow || narrow && room4 !== this.pageRows) {
-      this.narrow = narrow; this.pageRows = room4;
+    if (narrow !== this.narrow || narrow && pageRows !== this.pageRows) {
+      this.narrow = narrow; this.pageRows = pageRows;
       if (!narrow) this.term.resize(this.cols, this.rows);
       if (this.lines) this.paint(this.lines);
     }
