@@ -150,9 +150,43 @@ function decorate(lines, agent) {
   return {out, bg, row};
 }
 
+const widthOf = c => /\p{M}|[\u200b-\u200f\ufe0f]/u.test(c) ? 0 : /[\u1100-\u115f\u2e80-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe30-\ufe6f\uff00-\uff60\uffe0-\uffe6]|\p{Emoji_Presentation}/u.test(c) ? 2 : 1;
+
+// Breaks a line (it may hold colours) into parts not wider than cols; hard = at any character, not between words
+function wrap(line, cols, hard) {
+  const plain = line.replace(/\x1b\[[\d;]*m/g, "").trimEnd();
+  let size = 0;
+  for (const c of plain) size += widthOf(c);
+  if (/^\s*[─━═╌]{10}/.test(plain)) {   // a rule stays one line
+    let left = cols;
+    return [line.replace(/\x1b\[[\d;]*m|./gu, c => c[0] === "\x1b" || (left -= widthOf(c)) >= 0 ? c : "")];
+  }
+  if (size <= cols) return [line.replace(/\s+$/, "")];
+  if (!hard) line = line.replace(/(\S) {4,}(?=\S)/g, "$1  ");
+  const hang = hard ? 0 : Math.min(plain.match(/^\s*(?:(?:[●•⏺❯›⎿*-]|\d+[.)])\s+)?/)[0].length, cols >> 2);
+  const out = [];
+  let part = "", w = 0, space = -1, after = 0;   // where the last space of the part is, and the width up to it
+  for (const c of line.replace(/\s+$/, "").match(/\x1b\[[\d;]*m|./gu) || []) {
+    if (c[0] === "\x1b") { part += c; continue; }
+    const n = widthOf(c);
+    if (w + n > cols) {
+      const at = !hard && space > 0 && c !== " " ? space : part.length;
+      const rest = part.slice(at + (at < part.length ? 1 : 0));
+      out.push(part.slice(0, at));
+      part = " ".repeat(hang) + rest;
+      w = hang + (at === space ? w - after : 0);
+      space = -1;
+      if (c === " " && !hard) continue;
+    }
+    part += c; w += n;
+    if (c === " " && w > hang + 1) { space = part.length - 1; after = w; }
+  }
+  return [...out, part];
+}
+
 class Pane {
   constructor(svc, sid) {
-    Object.assign(this, {svc, sid, used: Date.now(), lines: null, cols: 80, rows: 24, ch: 0});
+    Object.assign(this, {svc, sid, used: Date.now(), lines: null, cols: 80, rows: 24, tab: [80, 24], narrow: 0, past: [], ch: 0});
     this.box = el("div", {className: "pane"});
     const t = this.term = new Terminal({
       allowProposedApi: true, scrollback: 20000, fontFamily: family(), fontSize: look.size,
@@ -170,6 +204,15 @@ class Pane {
     this.box.addEventListener("focusin", () => { if (!same(active, this)) select(this.svc, this.sid, false); });
     this.box.addEventListener("click", e => { if (!e.target.closest(".xterm")) this.term.focus(); });
     this.touch();
+    t.attachCustomWheelEventHandler(e => {
+      const px = e.deltaMode ? e.deltaY * this.rowHeight() : e.deltaY, before = this.box.scrollTop;
+      if (this.live) return true;
+      this.box.scrollTop += px;
+      if (this.box.scrollTop !== before) { e.preventDefault(); return false; }
+      return !this.scrollAgent(e.deltaMode === 1 ? e.deltaY : e.deltaMode === 2 ? e.deltaY * this.rows : e.deltaY / this.rowHeight());
+    });
+    this.low = true;   // the end of the text is in sight, and stays so
+    this.box.addEventListener("scroll", () => { this.low = this.box.scrollTop + this.box.clientHeight >= this.box.scrollHeight - 8; });
     this.resizer = new ResizeObserver(() => this.fit());
     this.resizer.observe(this.box);
     this.open();
@@ -186,7 +229,21 @@ class Pane {
     for (const n of [4, 10, 11, 12]) p.registerOscHandler(n, d => d.includes("?"));
   }
 
-  // A finger moves the text like the wheel does; sideways the browser scrolls by itself
+  rowHeight() { return (this.term.element?.querySelector(".xterm-screen").clientHeight || 1) / this.term.rows || 16; }
+
+  // Text mode: Konsole gives no earlier output, but Claude Code scrolls its conversation itself when it gets the mouse wheel
+  scrollAgent(lines) {
+    if (this.live || this.info?.agent !== "claude") return false;
+    this.wheel = (this.wheel || 0) + lines;
+    const n = Math.max(-15, Math.min(15, Math.trunc(this.wheel)));
+    if (!n) return true;
+    this.wheel = 0;
+    const turn = `\x1b[<${n < 0 ? 64 : 65};${this.cols >> 1};${this.rows >> 1}M`.repeat(Math.abs(n));
+    if (this.ch) send({t: "in", ch: this.ch, d: b64(new TextEncoder().encode(turn))});
+    return true;
+  }
+
+  // A finger moves the text like the wheel does
   touch() {
     let y = null, id = null, rest = 0;
     const find = e => [...e.changedTouches].find(t => t.identifier === id);
@@ -199,11 +256,12 @@ class Pane {
       y = t.clientY;
       this.box.scrollTop += d;
       if (this.box.scrollTop !== before) return;
-      const t2 = this.term, screen = t2.element.querySelector(".xterm-screen"), row = screen.clientHeight / t2.rows;
+      const t2 = this.term, screen = t2.element.querySelector(".xterm-screen"), row = this.rowHeight();
       rest += d;
       const lines = Math.trunc(rest / row);
       if (!lines) return;
       rest -= lines * row;
+      if (this.scrollAgent(lines)) return;
       if (t2.buffer.active.type === "normal" && t2.modes.mouseTrackingMode === "none") t2.scrollLines(lines);
       else screen.dispatchEvent(new WheelEvent("wheel", {deltaY: lines, deltaMode: 1, clientX: t.clientX, clientY: t.clientY, bubbles: true, cancelable: true}));
     }, {passive: true});
@@ -215,6 +273,8 @@ class Pane {
     if (this.ch) send({t: "close", ch: this.ch});
     this.ch = nextId++;
     this.lines = null;
+    this.past = [];
+    this.asked = "0 0";
     this.ended = false;
     this.live = !!this.info?.live;
     this.pid = this.info?.pid;
@@ -225,8 +285,8 @@ class Pane {
   receive(m) {
     const t = this.term;
     if (m.t === "size") {
-      this.cols = m.cols; this.rows = m.rows;
-      t.resize(m.cols, m.rows);
+      this.cols = m.cols; this.rows = m.rows; this.tab = m.tab;
+      if (this.live || !this.narrow) t.resize(m.cols, m.rows);
       this.fit();
     } else if (m.t === "out") {
       t.write(unb64(m.d));
@@ -251,17 +311,50 @@ class Pane {
     if (lines[row] !== this.typedLine) this.moved = false;
     this.typedLine = lines[row];
     let out = `\x1b[?25l\x1b[?7l\x1b[?2004${shell ? "h" : "l"}`;
-    const k = old ? shift(old, lines) : 0;
+    const k = old && agent !== "claude" ? shift(old, lines) : 0;   // Claude Code keeps its history itself, see scrollAgent
+    if (k) this.past = [...this.past, ...old.slice(0, k)].slice(-300);
+    if (this.narrow) return this.paintNarrow({text, bg, row, agent, shell, line: lines[row], out});
     if (k) out += `\x1b[${rows};1H` + "\n".repeat(k);
     for (let i = 0; i < rows; i++) out += `\x1b[${i + 1};1H\x1b[0m${bg[i] || ""}\x1b[2K` + (text[i] || "") + "\x1b[0m";
     if (shell && row >= 0) {   // the cursor stands after the typed text: this text once more, and it is there by itself
-      const line = lines[row], typed = agent ? line.replace(/\s+$/, "") : line, start = agent ? 2 : 0;
-      const hint = agent === "codex" && !this.typed || agent === "claude" && /^❯\s(Try "|Press )/.test(line);
-      const body = hint ? line.slice(0, 2) : typed.padEnd(start), left = Math.min(this.left || 0, Math.max(0, [...body].length - start));
-      const colour = agent ? (bg[row] || "") + `\x1b[${agent === "claude" && bg[row].endsWith(";237m") ? CLAUDE.text : "39"}m` : "";
-      out += `\x1b[${row + 1};1H${colour}${body.replace(/[\x00-\x1f\x7f-\x9f]/g, " ")}\x1b[0m` + (left ? `\x1b[${left}D` : "") + "\x1b[?25h";
+      const {body, left, colour} = this.typedText(lines[row], agent, bg[row]);
+      out += `\x1b[${row + 1};1H${colour}${body}\x1b[0m` + (left ? `\x1b[${left}D` : "") + "\x1b[?25h";
     }
     this.term.write(out);
+  }
+
+  typedText(line, agent, bg) {
+    const typed = agent ? line.replace(/\s+$/, "") : line, start = agent ? 2 : 0;
+    const hint = agent === "codex" && !this.typed || agent === "claude" && /^❯\s(Try "|Press )/.test(line);
+    const body = (hint ? line.slice(0, 2) : typed.padEnd(start)).replace(/[\x00-\x1f\x7f-\x9f]/g, " ");
+    const left = Math.min(this.left || 0, Math.max(0, [...body].length - start));
+    return {body, left, colour: agent ? (bg || "") + `\x1b[${agent === "claude" && bg.endsWith(";237m") ? CLAUDE.text : "39"}m` : ""};
+  }
+
+  // The lines of Konsole are longer than the page is wide: they are broken, and the page scrolls down only
+  paintNarrow({text, bg, row, agent, shell, line, out}) {
+    const cols = this.narrow, last = text.findLastIndex(l => l.trim()), rows = [], add = (part, start) => rows.push([part, start]);
+    for (const l of this.past) for (const part of wrap(l.replace(/[\x00-\x1f\x7f-\x9f]/g, " "), cols)) add(part, "\x1b[0m");
+    let first = 0;
+    for (let i = 0; i <= last; i++) {
+      if (i === row) first = rows.length;
+      wrap(text[i], cols, i === row).forEach((part, n) => add(part, n ? "" : "\x1b[0m" + (bg[i] || "")));
+    }
+    let end = "";
+    if (shell && row >= 0) {
+      const {body, left} = this.typedText(line, agent, bg[row]), before = [...body].slice(0, [...body].length - left).join("");
+      let y = first, x = 0;
+      for (const c of before) { const n = widthOf(c); if (x + n > cols) { y++; x = 0; } x += n; }
+      if (x >= cols) { y++; x = 0; }
+      if (y >= rows.length) add("", "\x1b[0m");
+      end = `\x1b[${y + 1};${x + 1}H\x1b[?25h`;
+    }
+    const t = this.term, box = this.box, height = Math.max(rows.length, this.pageRows);
+    if (t.cols !== cols || t.rows !== height) t.resize(cols, height);
+    out += "\x1b[H\x1b[3J";
+    rows.forEach(([part, start], i) => { out += `\x1b[${i + 1};1H${start}\x1b[2K${part}`; });
+    out += `\x1b[0m\x1b[${rows.length + 1};1H` + (rows.length < height ? "\x1b[J" : "") + end;
+    t.write(out, () => { if (this.low) box.scrollTop = box.scrollHeight; });
   }
 
   input(bytes, raw) {
@@ -306,19 +399,49 @@ class Pane {
     return true;
   }
 
-  // The size in characters belongs to Konsole, so the font adapts to the page
+  // The size in characters belongs to Konsole, so the font adapts to the page. Where it would be too small to read,
+  // the lines get shorter instead: this page breaks them, and a live tab is asked for a smaller size
   fit() {
-    if (!this.box.isConnected || !this.box.clientWidth) return;
-    let size = zoom;
-    if (!size) {
-      const c = (Pane.canvas ||= document.createElement("canvas")).getContext("2d");
-      c.font = `100px ${family()}`;
-      const w = c.measureText("W").width / 100;
-      const wide = (this.box.clientWidth - 26) / this.cols / w, high = (this.box.clientHeight - 10) / this.rows / 1.2;
-      // too small to read is worse than scrolling sideways
-      size = Math.max(6, Math.floor(Math.max(Math.min(wide, high, 22), Math.min(9, high)) * 2) / 2);
+    const box = this.box;
+    if (!box.isConnected || !box.clientWidth) return;
+    const c = (Pane.canvas ||= document.createElement("canvas")).getContext("2d");
+    c.font = `100px ${family()}`;
+    const m = c.measureText("W"), w = m.width / 100, h = (m.fontBoundingBoxAscent + m.fontBoundingBoxDescent) / 100 || 1.2;
+    const phone = innerWidth <= 1000 || innerHeight <= 500, dpr = devicePixelRatio || 1, half = x => Math.floor(x * 2) / 2;
+    const room = box.clientWidth - (phone ? 14 : 26), height = box.clientHeight - 10, [tabCols, tabRows] = this.tab;
+    const wide = n => room / n / w, line = size => Math.ceil(size * h * dpr);
+    const rest = () => { if (this.low) requestAnimationFrame(() => { box.scrollTop = box.scrollHeight; }); };
+    const natural = (cols, rows) => half(Math.min(wide(cols), Math.max(height / rows / h, phone ? 9 : 6), 22));
+    let size = zoom || (wide(tabCols) < (phone ? 9 : 7.5) ? 12 : natural(tabCols, tabRows));
+    const cols = Math.min(tabCols, Math.max(10, Math.floor(room / size / w))), room4 = Math.max(4, Math.floor(height * dpr / line(size)));
+    let rows = this.rows;
+    if (this.live) {
+      const less = cols < tabCols || (zoom || phone) && room4 < tabRows;
+      this.ask(less ? cols : 0, less ? Math.min(room4, tabRows) : 0);
+      // until it has got the size, or when another page wants a smaller one
+      size = less ? Math.max(3, Math.min(size, half(wide(this.cols)))) : this.cols < tabCols ? natural(this.cols, this.rows) : size;
     }
     if (this.term.options.fontSize !== size) this.term.options.fontSize = size;
+    const narrow = !this.live && (cols < tabCols || (zoom || phone) && room4 < tabRows) ? cols : 0;
+    if (narrow) rows = room4;
+    // a page higher than the Konsole window: the lines move apart down to the bottom instead of leaving it empty
+    const spread = narrow ? 1 : Math.max(1, Math.min(1.7, (Math.floor(height / rows * dpr) + 0.01) / Math.ceil((this.term._core?._charSizeService?.height || size * h) * dpr)));
+    if (this.term.options.lineHeight !== spread) this.term.options.lineHeight = spread;
+    if (narrow !== this.narrow || narrow && room4 !== this.pageRows) {
+      this.narrow = narrow; this.pageRows = room4;
+      if (!narrow) this.term.resize(this.cols, this.rows);
+      if (this.lines) this.paint(this.lines);
+    }
+    rest();
+  }
+
+  // The most characters this page can show of a live tab; 0 = as many as Konsole has
+  ask(cols, rows) {
+    const want = `${cols} ${rows}`;
+    if (!this.live || !this.ch || want === this.asked) return;
+    this.asked = want;
+    clearTimeout(this.asking);
+    this.asking = setTimeout(() => { if (this.ch) send({t: "fit", ch: this.ch, cols, rows}); }, cols ? 150 : 0);
   }
 
   attach() {
@@ -334,6 +457,8 @@ class Pane {
     this.box.remove();
   }
 }
+
+document.addEventListener("visibilitychange", () => { for (const p of panes.values()) document.hidden ? p.ask(0, 0) : p.fit(); });
 
 function shift(old, now) {
   for (let k = 1; k < old.length - 2; k++) {
@@ -411,9 +536,6 @@ function render() {
     store.set("active", active);
   }
   $("title").textContent = s ? s.title : "";
-  $("mode").hidden = !s || s.live || !canLive;
-  $("mode").textContent = "Включить полный режим";
-  $("mode").title = "Konsole отдаёт содержимое этой вкладки только текстом, цвета и курсор показаны приблизительно. В полном режиме они точные.";
   document.title = s ? s.title + " — Konsole" : "Konsole";
   for (const id of ["cast", "split-side", "split-down", "find", "smaller", "fit", "larger", "more"]) $(id).disabled = !s;
   $("cast").classList.toggle("on", !!casting && !!here && casting === winKey(here.w));
@@ -526,7 +648,10 @@ function renderStage(here) {
     const hidden = [...panes].filter(([, p]) => !p.box.isConnected).sort((a, b) => a[1].used - b[1].used);
     while (panes.size > KEEP_PANES && hidden.length) { const [k, p] = hidden.shift(); p.dispose(); panes.delete(k); }
   }
-  for (const p of panes.values()) p.box.classList.toggle("on", same(active, p));
+  for (const p of panes.values()) {
+    p.box.classList.toggle("on", same(active, p));
+    if (!p.box.isConnected) p.ask(0, 0);
+  }
 }
 
 function note() {
@@ -784,7 +909,6 @@ async function toggleCast() {
   refocus();
 }
 $("cast").onclick = toggleCast;
-$("mode").onclick = () => { const t = find(active); if (t) goLive(t.w, active.sid); };
 $("search").onsubmit = e => { e.preventDefault(); search(false); };
 $("prev").onclick = () => search(true);
 $("search-close").onclick = () => { $("search").hidden = true; current()?.finder.clearDecorations(); current()?.term.focus(); };

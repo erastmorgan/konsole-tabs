@@ -36,6 +36,7 @@ CODEX = os.environ.get("CODEX_HOME") or os.path.join(HOME, ".codex")
 CODEX_MAP = os.path.join(STATE, "codex-tabs.json")  # codex process -> thread, from earlier snapshots
 LOG = os.path.join(STATE, "restore.log")
 RESTORED = os.path.join(STATE, "restored.json")  # window of a snapshot -> the window opened for it
+LIVE_TABS = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config"), "konsole-tabs/live-tabs")  # install.sh --live-tabs
 ALIVE = os.path.join(STATE, "alive.json")  # boot id -> last time Konsole was seen running
 LIVE_DIR = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}", "konsole-live")
 SHUTDOWN_GAP = 120     # windows closed this close to the end of a session were closed by the shutdown
@@ -823,14 +824,22 @@ def runs_shell(pid):
         if argv and os.path.basename(argv[0]) != "konsole":   # not started yet
             break
         time.sleep(0.05)
+    if os.path.exists(LIVE_TABS) and time.time() - start_time(pid) < 5:   # its shell is about to become konsole-live
+        end = time.monotonic() + 3
+        while not tab_pids(pid, 0, children_map())[2] and time.monotonic() < end:
+            time.sleep(0.05)
+        argv = cmdline(pid)
+    if live_socket(pid):
+        return "--" not in argv
     shells = {"zsh", "bash", "sh", "dash", "fish", "ksh", "tcsh", os.path.basename(os.environ.get("SHELL") or "sh")}
     return bool(argv) and os.path.basename(argv[0]).lstrip("-") in shells \
         and all(a.startswith("-") and a != "-c" for a in argv[1:])
 
 
-def tab_command(tab, live=False):
+def tab_command(tab, live=False, shell=None):
+    """What to type into a new tab; shell is its process, which may be konsole-live already"""
     cwd, run = shlex.quote(tab["cwd"]), agent_command(tab)
-    prog = live_program() if live or tab.get("live") else None
+    prog = live_program() if (live or tab.get("live")) and not (shell and live_socket(shell)) else None
     if prog:
         return f"exec {shlex.quote(prog)} --cwd {cwd}" + (f" --run {shlex.quote(run)}" if run else "")
     return f"cd -- {cwd}" + (f" && {run}" if run else "")
@@ -903,7 +912,7 @@ def restore_window(win, skip_ids, dry, live=False):
         if t["kind"] == "codex" and t.get("session_id"):
             wait_codex_lock_free(t["session_id"])
         if runs_shell(int(q(svc, sp, "processId") or 0)):
-            q(svc, sp, "runCommand", tab_command(t, live))
+            q(svc, sp, "runCommand", tab_command(t, live, int(q(svc, sp, "processId") or 0)))
         else:
             log(f"tab {i + 1} '{t.get('title_local')}': its profile starts a program instead of a shell, nothing is typed into it")
         if t.get("active"):

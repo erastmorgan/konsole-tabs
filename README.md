@@ -50,10 +50,15 @@ Requirements: KDE Plasma, Konsole, `qdbus6` (or `qdbus`), Python 3, systemd user
 ./install.sh --desktop-shortcut   # + a "restore tabs" launcher on the desktop
 ./install.sh --web                # + the web page, see below
 ./install.sh --live-restore       # restored tabs get the full mirror in the web page
+./install.sh --live-tabs          # every new Konsole tab gets the full mirror, also one opened in Konsole itself
 ./install.sh --uninstall
 ```
 
 Options can be combined. `--live-restore` applies to the launchers written by the same run.
+
+`--live-tabs` puts a marked block at the top of `~/.zshrc` or `~/.bashrc` (the old file is kept as
+`*.before-konsole-tabs`): a shell started by Konsole itself continues inside `konsole-live`. When that program
+fails at the start, the tab gets a plain shell. `--uninstall` removes the block.
 
 The installer also adds Konsole to Plasma's session-restore exclusions (`excludeApps` in
 `ksmserverrc`); otherwise Plasma reopens Konsole at login as an extra empty window.
@@ -122,7 +127,7 @@ There are two kinds of tabs:
   splits opened from the page use it; in any other tab run `exec konsole-live`.
 - **Text** (empty dot): any other tab. Konsole gives only its visible text, without colours, cursor and
   earlier output; typing works. The page guesses the input field, the cursor and the main colours of Claude
-  Code and Codex from the text. "Включить полный режим" above the terminal makes the tab a full mirror: a free
+  Code and Codex from the text. "Включить полный режим" in the menu of the tab makes it a full mirror: a free
   agent is ended and resumed with the same conversation (its background tasks end, options such as `--model`
   are not repeated); an agent that works or asks something is left alone. The menu of a window does it for all tabs.
 

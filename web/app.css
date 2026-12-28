@@ -41,7 +41,6 @@ input[type=checkbox] { accent-color: var(--accent); }
 main { flex: 1; min-width: 0; display: flex; flex-direction: column; isolation: isolate; }
 #bar { display: flex; align-items: center; gap: 6px; padding: 6px 8px; border-bottom: 1px solid var(--line); }
 #title { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 40px; }
-#mode { flex: none; font-size: 13px; white-space: nowrap; }
 .grow { flex: 1; }
 #cast.on { background: var(--bad); border-color: var(--bad); color: #2b0505; }
 #search { display: flex; gap: 6px; padding: 6px 8px; border-bottom: 1px solid var(--line); }
@@ -68,12 +67,12 @@ body[data-tabs=bottom] #side { border-top: 1px solid var(--line); }
 #stage { flex: 1; min-height: 0; display: flex; }
 #stage .group { flex: 1; min-width: 0; min-height: 0; display: flex; gap: 1px; background: var(--line); }
 #stage .group.column { flex-direction: column; }
-.pane { touch-action: pan-x; flex: 1; min-width: 0; min-height: 0; overflow: auto; background: var(--term, var(--bg)); padding: 4px; }
+.pane { touch-action: none; flex: 1; min-width: 0; min-height: 0; overflow: hidden auto; background: var(--term, var(--bg)); padding: 4px; }
 .group > .pane:not(:only-child).on { box-shadow: inset 0 2px var(--accent); }
-.pane .xterm { width: max-content; }
+.pane .xterm { width: max-content; overflow: hidden; }   /* its hidden input field must not make the pane higher */
 .empty { margin: auto; text-align: center; color: var(--dim); display: grid; gap: 12px; justify-items: center; padding: 20px; }
-#keys { display: none; gap: 5px; padding: 5px; overflow-x: auto; border-top: 1px solid var(--line); }
-#keys button { flex: none; min-width: 42px; min-height: 38px; }
+#keys { display: none; flex-wrap: wrap; gap: 4px; padding: 4px; border-top: 1px solid var(--line); }
+#keys button { flex: 1 0 auto; min-width: 38px; min-height: 36px; padding: 0 5px; font-size: 13px; }
 #keys button.on { background: var(--accent); color: #08251f; }
 
 #menu { position: fixed; z-index: 5; min-width: 230px; max-height: 90dvh; overflow: auto; background: var(--panel); border: 1px solid var(--line); border-radius: 7px; padding: 5px; box-shadow: 0 8px 24px #0008; }
@@ -107,10 +106,16 @@ dialog .buttons { display: flex; justify-content: flex-end; gap: 8px; }
   body:is([data-tabs=left], [data-tabs=right]) #side { position: fixed; inset: 0 auto 0 0; z-index: 4; width: min(310px, 86vw); box-shadow: 0 0 40px #000c; }
   body[data-tabs=right] #side { inset: 0 0 0 auto; }
   body:is([data-tabs=left], [data-tabs=right]):not(.side) #side { display: none; }
-  .optional, #mode, #fit { display: none; }
   .tab .go { padding-block: 9px; }
+  body:is([data-tabs=top], [data-tabs=bottom]) #side {
+    flex-direction: column;
+    & #window { width: auto; }
+    & #windows { flex: none; flex-wrap: wrap; max-height: 82px; overflow: hidden auto; }
+    & .win { border: 0; }
+    & .tab { max-width: calc(100% - 4px); }
+  }
   .tab .x { visibility: visible; }
 }
-@media (max-width: 1100px) { #mode { display: none; } }
 @media (max-width: 500px) { #find { display: none; } }
 body.noside #side { display: none; }
+@media (max-width: 1000px) { .optional, #fit { display: none; } }

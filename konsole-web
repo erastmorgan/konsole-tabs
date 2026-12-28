@@ -346,9 +346,12 @@ def target(a):
 
 
 def go_live(svc, sid, cwd=None):
-    prog = kt.live_program()
-    if prog and kt.runs_shell(int(K.ses(svc, sid, "processId"))):
-        K.ses(svc, sid, "runCommand", kt.tab_command({"kind": "shell", "cwd": cwd or kt.HOME}, live=True))
+    shell = int(K.ses(svc, sid, "processId"))
+    if not kt.live_program() or not kt.runs_shell(shell):
+        return
+    inner, _, relay = kt.tab_pids(shell, 0, kt.children_map())
+    if not relay or cwd and kt.cwd_of(inner) != os.path.realpath(cwd):
+        K.ses(svc, sid, "runCommand", kt.tab_command({"kind": "shell", "cwd": cwd or kt.HOME}, True, shell))
 
 
 def folder(path):
@@ -613,8 +616,8 @@ class LiveChannel:
                 head = read_exact(self.sock, 5)
                 data = read_exact(self.sock, struct.unpack(">I", head[1:])[0])
                 if head[:1] == b"S":
-                    cols, rows = map(int, data.split())
-                    self.page.send({"t": "size", "ch": self.ch, "cols": cols, "rows": rows})
+                    cols, rows, *tab = map(int, data.split())
+                    self.page.send({"t": "size", "ch": self.ch, "cols": cols, "rows": rows, "tab": tab or [cols, rows]})
                 else:
                     self.page.send({"t": "out", "ch": self.ch, "d": base64.b64encode(data).decode(),
                                     "history": head[:1] == b"H"})
@@ -629,6 +632,14 @@ class LiveChannel:
             except OSError:
                 self.close()   # half a frame may have gone; the page connects again
                 raise UserError("программа во вкладке не читает ввод")
+
+    def fit(self, cols, rows):
+        """The page has room for this many characters only."""
+        with self.lock:
+            try:
+                self.sock.sendall(live_frame(b"W", b"%d %d" % (cols, rows)))
+            except OSError:
+                self.close()
 
     def close(self):
         try:
@@ -681,7 +692,7 @@ class TextChannel:
             now = self.size()
             if now != size:
                 size = now
-                self.page.send({"t": "size", "ch": self.ch, "cols": size[0], "rows": size[1]})
+                self.page.send({"t": "size", "ch": self.ch, "cols": size[0], "rows": size[1], "tab": size})
                 lines = None
             if new != lines:
                 lines = new
@@ -842,6 +853,10 @@ class Page:
             c = self.channels.pop(ch, None)
             if c:
                 c.close()
+        elif kind == "fit":
+            c = self.channels.get(ch)
+            if isinstance(c, LiveChannel):
+                c.fit(int(m["cols"]), int(m["rows"]))
         elif kind == "ping":
             self.send({"t": "pong"})
         elif kind == "cast":

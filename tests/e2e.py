@@ -320,6 +320,81 @@ class Web(unittest.TestCase):
         b.ok("go_live", **b.tab(svc, agent))   # again: nothing happens
         b.ok("close_window", svc=svc, win=r["win"])
 
+    def test_new_tabs_of_konsole_are_live(self):
+        b, rc, home = self.b, kt.HOME + "/.zshrc", kt.HOME
+        with open(rc) as f:
+            old = f.read()
+        with open(f"{REPO}/shell/live-tabs.sh") as f:
+            block = f.read()
+        os.makedirs(home + "/.local/bin", exist_ok=True)
+        os.symlink(f"{REPO}/konsole-live", home + "/.local/bin/konsole-live")
+        os.makedirs(os.path.dirname(kt.LIVE_TABS), exist_ok=True)
+
+        def restore():
+            with open(rc, "w") as f:
+                f.write(old)
+            os.remove(kt.LIVE_TABS)
+            os.remove(home + "/.local/bin/konsole-live")
+        self.addCleanup(restore)
+        with open(rc, "w") as f:
+            f.write(block + old)
+        open(kt.LIVE_TABS, "w").close()
+        r = self.window()   # from the page: not started twice
+        svc, w = r["svc"], f"/Windows/{r['win']}"
+        sid = int(kt.q(svc, w, "newSession", "", "/etc"))   # as Konsole itself does it
+        b.wait("live by itself", lambda: (lambda s: s and s["live"] and s["cwd"] == "/etc" and not s["busy"])(b.session(svc, sid)))
+        self.assertNotIn("konsole-live", text(svc, sid))
+        self.assertNotIn("konsole-live", text(svc, r["sid"]))
+        b.open(31, svc, sid)
+        b.type(31, "zsh -ic 'echo in$((1+1))ner'; echo done$((1+1))\r")   # a shell inside is an ordinary one
+        b.wait("inner shell", lambda: b"in2ner" in b.out.get(31, b"") and b"done2" in b.out[31])
+        # an agent is resumed in such a tab
+        make_claude()
+        os.makedirs(home + "/.claude/projects/p", exist_ok=True)
+        open(home + f"/.claude/projects/p/{SID % 7}.jsonl", "w").close()
+        n, _, _ = kt.restore_window({"tabs": [{"kind": "claude", "session_id": SID % 7, "cwd": "/usr", "title_local": "Агент"}]}, set(), False, True)
+        self.assertEqual(n, 1)
+        got = lambda: [s for x in b.state["windows"] for s in x["sessions"].values() if s["title"] == "Агент"]
+        b.wait("agent in a live tab", lambda: any(s["live"] and s["agent"] == "claude" and s["cwd"] == "/usr" for s in got()))
+
+    def test_phone_size(self):
+        """A live tab is as wide as the smallest page that shows it, and as Konsole again after that."""
+        b, r = self.b, self.window()
+        b.open(41, r["svc"], r["sid"])
+        b.wait("shell", lambda: b.out.get(41))
+        shell = kt.tab_pids(int(kt.q(r["svc"], f"/Sessions/{r['sid']}", "processId")), 0, kt.children_map())[0]
+
+        def size():
+            fd = os.open(f"/proc/{shell}/fd/0", os.O_RDONLY | os.O_NOCTTY)
+            try:
+                return tuple(os.get_terminal_size(fd))
+            finally:
+                os.close(fd)
+        full = size()
+        b.send({"t": "fit", "ch": 41, "cols": 30, "rows": 10})
+        b.wait("small", lambda: size() == (30, 10))
+        b.send({"t": "fit", "ch": 41, "cols": 999, "rows": 999})
+        b.wait("never larger than Konsole", lambda: size() == full)
+        b.send({"t": "fit", "ch": 41, "cols": 30, "rows": 10})
+        b.wait("small again", lambda: size() == (30, 10))
+        b.send({"t": "close", "ch": 41})   # the phone is gone
+        b.wait("as Konsole", lambda: size() == full)
+
+    def test_broken_relay_leaves_a_shell(self):
+        pid, fd = pty.fork()
+        if pid == 0:
+            env = {**os.environ, "XDG_RUNTIME_DIR": "/proc/no/such", "SHELL": "/bin/bash"}
+            os.execve(f"{REPO}/konsole-live", ["konsole-live", "--", "bash", "--norc", "-c", "echo still$((1+1))"], env)
+        self.addCleanup(os.close, fd)
+        got = b""
+        try:
+            while part := os.read(fd, 4096):
+                got += part
+        except OSError:
+            pass
+        os.waitpid(pid, 0)
+        self.assertIn(b"still2", got)
+
     def test_agent_that_asks_is_left_alone(self):
         web, line = load("konsole-web"), "─" * 30
         free = ["● ответ", "", line, "❯\xa0", line, "  ⏵⏵ auto mode on"]

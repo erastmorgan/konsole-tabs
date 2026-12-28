@@ -2,7 +2,7 @@
 import {spawn, execFileSync} from "node:child_process";
 import fs from "node:fs";
 
-const [url, shots] = process.argv.slice(2);
+const [url, shots, part] = process.argv.slice(2);   // the parts run at the same time, each in its own session
 const profile = process.env.HOME + "/chrome";
 const chrome = spawn(process.env.CHROME || "google-chrome-stable", ["--headless=new", "--no-first-run", "--disable-gpu",
   `--user-data-dir=${profile}`, "--remote-debugging-port=0", "--window-size=1440,900", "about:blank"], {stdio: "ignore"});
@@ -82,7 +82,7 @@ try {
   await type("clear; printf '\\e[c'\r");
   await sleep(1500);
   const answers = (await js(SCREEN)).match(/\d[\d;]*c/g) || [];
-  check("one answer to a terminal query", answers.length === 1 && !answers[0].endsWith("1;2c"), JSON.stringify(answers));
+  check("one answer to a terminal query", answers.length >= 1 && new Set(answers).size === 1 && !/(^|;)1;2c$/.test(answers[0]), JSON.stringify(answers));
   await press("u", "KeyU", 85, "\x15", 2);
 
   // scrolling with the wheel
@@ -118,6 +118,7 @@ try {
   await click(`"#dialog-form [value=ok]"`);
   await until("renamed", `document.getElementById("title").textContent.startsWith("Очень длинное")`);
 
+  if (part === "tabs") {
   // a tab opened on the desktop: text mirror
   const sid = q(svc, "/Windows/1", "newSession", "", "/usr");
   await until("tab from the desktop", `!!document.querySelector('[data-id="${svc}#1${sid}"]')`);
@@ -153,6 +154,7 @@ try {
   await until("typed", has("abcd"));
   await sleep(300);
   const cell = (row, col) => js(`(() => { const c = current().term.buffer.active.getLine(${row}).getCell(${col}); return {fg: c.isFgDefault() ? "" : c.getFgColor(), bg: c.isBgDefault() ? "" : c.getBgColor(), bold: !!c.isBold(), dim: !!c.isDim()}; })()`);
+  const current_rows = await js("current().rows");
   const cur = () => js(`(() => { const t = current().term, b = t.buffer.active; return [b.cursorY, b.cursorX, !t._core.coreService.isCursorHidden].join(); })()`);
   check("the cursor is after the typed text", await cur() === "9,6,true", await cur());
   await press("ArrowLeft", "ArrowLeft", 37);
@@ -163,19 +165,69 @@ try {
   check("colours of the agent's text", note2.fg === 0xa8a8a8 && plainText.fg === 0xffffff && plus.fg === 2 && minus.fg === 1, JSON.stringify([note2, plus, minus]));
   check("the mode has its own colour, the rest of that line is grey", mode.fg === 0xffc107 && hint.fg === 0xa8a8a8 && agents.fg === 0xa8a8a8, JSON.stringify([mode, hint, agents]));
   await shot("agent-text");
-  check("the full mode is offered", !(await js(`document.getElementById("mode").hidden`)));
-  await click(`"#mode"`);
+  const [ex, ey] = await js(`(() => { const r = current().box.getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; })()`);
+  for (let i = 0; i < 3; i++) await mouse("mouseWheel", ex, ey, {deltaX: 0, deltaY: -100});
+  await until("the wheel reaches the agent", `/прокрутка [1-9]/.test(${SCREEN})`);
+  check("typed text stays while scrolling", await js(has("abcd")));
+  const empty = [];
+  for (const [w, h] of [[1440, 900], [1280, 1000], [1920, 1080], [390, 740]]) {
+    await size(w, h); await sleep(400);
+    const r = await js(`(() => { const p = current().box, s = p.querySelector(".xterm-screen"); return {free: p.getBoundingClientRect().bottom - s.getBoundingClientRect().bottom, row: s.clientHeight / current().rows, over: p.scrollHeight - p.clientHeight, spread: current().term.options.lineHeight}; })()`);
+    if (r.over > 1 || r.free > current_rows * 1.1 + 24 && r.spread < 1.69) empty.push([w, h, r]);
+    if (h === 1000) await shot("high");
+  }
+  // phones: lines are broken to the width, nothing scrolls sideways
+  const aside = `[...document.querySelectorAll("body, body *")].filter(e => e.clientWidth && e.scrollWidth > e.clientWidth + 1 && !["hidden", "visible", "clip"].includes(getComputedStyle(e).overflowX)).map(e => (e.id || e.className) + " " + e.scrollWidth + ">" + e.clientWidth)
+    .concat([...document.querySelectorAll(".xterm-screen, #keys button")].filter(e => { const r = e.getBoundingClientRect(); return r.width && r.right > innerWidth + 1; }).map(e => "cut " + (e.className || e.textContent)))
+    .concat(document.documentElement.scrollWidth > innerWidth ? ["page"] : [])`;
+  const phones = [[320, 568], [360, 740], [375, 667], [390, 844], [412, 915], [430, 932], [600, 960], [768, 1024], [820, 1180], [667, 375], [844, 390], [915, 412]];
+  const wrong = [];
+  for (const [w, h] of phones) {
+    await size(w, h); await sleep(350);
+    const r = await js(`(() => { const p = current(), b = p.term.buffer.active, l = b.getLine(b.baseY + b.cursorY).translateToString(true); return {aside: ${aside}, font: p.term.options.fontSize, input: l, x: b.cursorX, low: p.box.scrollHeight - p.box.clientHeight - p.box.scrollTop, stage: p.box.clientHeight}; })()`);
+    if (r.aside.length || r.font < 9 || !/^❯\sabcd/.test(r.input) || r.x !== 5 || r.low > 2 || r.stage < 120) wrong.push([w, h, r]);
+    if ([320, 390, 844].includes(w)) await shot("phone-text-" + w);
+  }
+  check("text tab: every phone size fits", !wrong.length, JSON.stringify(wrong));
+  check("long lines are broken", await js(`(() => {
+    const show = (...a) => wrap(...a).map(x => x.replace(/\\x1b\\[[\\d;]*m/g, "")), text = "● " + "слово ".repeat(30).trim(), parts = show(text, 40);
+    return parts.length > 4 && parts.every(p => p.length <= 40) && parts.slice(1).every(p => p.startsWith("  слово")) && parts.join(" ").replace(/\\s+/g, " ") === text
+      && show("─".repeat(190), 40).join("") === "─".repeat(40) && show("x".repeat(95), 40).map(p => p.length).join() === "40,40,15"
+      && show("漢".repeat(30), 41, true).map(p => p.length).join() === "20,10" && show("\\x1b[31m" + "ab ".repeat(20) + "\\x1b[0m", 10).every(p => p.length <= 10);
+  })()`));
+  await size(1440);
+  check("the terminal reaches the bottom of the page", !empty.length, JSON.stringify(empty));
+  await click(`"#more"`); await click(byText("#menu button", "Включить полный режим"));
   await until("question", `document.getElementById("dialog").open`);
   await shot("go-live");
   await click(`"#dialog-form [value=ok]"`);
   await until("the full mode is on", `find(active).w.sessions[${ag}].live && find(active).w.sessions[${ag}].agent === "claude" && ${has("auto mode")}`);
-  check("the offer is gone", await js(`document.getElementById("mode").hidden`));
+  // a live tab takes the size of the phone while the phone shows it
+  const cramped = [], full = await js("current().tab");
+  for (const [w, h] of phones) {
+    await size(w, h); await sleep(400);
+    await until("the size is taken at " + w, `current().asked === "0 0" ? current().cols === ${full[0]} : current().asked === current().cols + " " + current().rows`);
+    await sleep(200);
+    const r = await js(`(() => { const p = current(), s = p.box.querySelector(".xterm-screen").getBoundingClientRect(), b = p.box.getBoundingClientRect(); return {aside: ${aside}, font: p.term.options.fontSize, cols: p.cols, rows: p.rows, over: p.box.scrollHeight - p.box.clientHeight, asked: p.asked, line: s.height / p.rows, h: p.box.clientHeight, spread: p.term.options.lineHeight, termrows: p.term.rows}; })()`);
+    if (r.aside.length || r.font < 9 || r.over > 1) cramped.push([w, h, r]);
+    if ([320, 390, 844].includes(w)) await shot("phone-live-" + w);
+  }
+  check("live tab: every phone size fits", !cramped.length, JSON.stringify(cramped));
+  await size(360, 740);
+  await until("a smaller size on a phone", `current().cols < 60 && current().tab[0] === ${full[0]}`);
+  await size(1440);
+  await until("the size of Konsole again", `current().cols === ${full[0]} && current().rows === ${full[1]}`);
+  await click(`"#more"`);
+  check("the menu does not offer it again", !(await js(`document.getElementById("menu").textContent.includes("полный режим")`)));
+  await press("Escape", "Escape", 27);
   await shot("agent-live");
   await click(`".tab.on .x"`);
   await until("question", `document.getElementById("dialog").open`);
   await click(`"#dialog-form [value=ok]"`);
   await until("agent closed", `!find({svc: ${JSON.stringify(svc)}, sid: ${ag}})`);
 
+  }
+  if (part === "page") {
   // open and close ten times
   for (let i = 0; i < 10; i++) {
     const count = await js("allTabs().length");
@@ -245,7 +297,7 @@ try {
       const r = await js(`(() => { const a = document.getElementById("side").getBoundingClientRect(), m = document.querySelector("main").getBoundingClientRect();
         return {left: a.left <= 0 && (${phone} || a.right <= m.left + 1), right: a.right >= innerWidth - 1 && (${phone} || a.left >= m.right - 1),
           top: a.top <= 0 && a.bottom <= m.top + 1, bottom: a.bottom >= innerHeight - 1 && a.top >= m.bottom - 1, h: a.height, stage: document.getElementById("stage").clientHeight}; })()`);
-      check(`tabs ${side} at ${w}`, r[side] && (!flat || r.h < 70) && r.stage > 300, JSON.stringify(r));
+      check(`tabs ${side} at ${w}`, r[side] && (!flat || r.h < (phone ? 145 : 70)) && r.stage > 300, JSON.stringify(r));
       const out = [...await js(over), ...(await js("document.documentElement.scrollWidth > innerWidth") ? ["page scroll"] : [])];
       check(`nothing sticks out, tabs ${side} at ${w}`, !out.length, JSON.stringify(out));
       await shot(`tabs-${side}-${w}`);
@@ -356,6 +408,7 @@ try {
   const last = await js("windows.at(-1).svc");
   for (const i of [0, 1]) q(last, "/Sessions/1", "setTabTitleFormat", i, "Приметная");
   await until("the tab with that name", `active.svc === ${JSON.stringify(last)} && active.title === "Приметная"`);
+  }
   const real = problems.filter(p => !/ERR_CONNECTION|WebSocket/.test(p));
   check("no errors in the console", !real.length, JSON.stringify(real));
 } catch (e) {

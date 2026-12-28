@@ -4,16 +4,18 @@
 #   ./install.sh --desktop-shortcut  also put a "restore tabs" launcher on the desktop
 #   ./install.sh --web               also the web page (konsole-web) on http://127.0.0.1:7690
 #   ./install.sh --live-restore      restored tabs run through konsole-live (full mirror in the web page)
+#   ./install.sh --live-tabs         every new Konsole tab runs through konsole-live (adds a block to ~/.zshrc or ~/.bashrc)
 #   ./install.sh --uninstall         remove everything (snapshots in ~/.local/state are kept)
 set -euo pipefail
 cd "$(dirname "$0")"
 
-shortcut= web= live= uninstall=
+shortcut= web= live= tabs= uninstall=
 for arg in "$@"; do
     case "$arg" in
         --desktop-shortcut) shortcut=1 ;;
         --web) web=1 ;;
         --live-restore) live=" --live" ;;
+        --live-tabs) tabs=1 ;;
         --uninstall) uninstall=1 ;;
         *) echo "unknown option: $arg" >&2; exit 2 ;;
     esac
@@ -25,12 +27,22 @@ AUTOSTART="${XDG_CONFIG_HOME:-$HOME/.config}/autostart/konsole-tabs-restore.desk
 DESKTOP_DIR="$(xdg-user-dir DESKTOP 2>/dev/null || echo "$HOME/Desktop")"
 SHORTCUT="$DESKTOP_DIR/konsole-tabs-restore.desktop"
 SHARE="${XDG_DATA_HOME:-$HOME/.local/share}/konsole-tabs"
+LIVE_TABS="${XDG_CONFIG_HOME:-$HOME/.config}/konsole-tabs/live-tabs"
+HEAD="$(head -n 1 shell/live-tabs.sh)" TAIL="$(tail -n 1 shell/live-tabs.sh)"
+
+without_block() { awk -v head="$HEAD" -v tail="$TAIL" '$0 == head {skip = 1} !skip {print} $0 == tail {skip = 0}' "$1"; }
 
 if [[ -n "$uninstall" ]]; then
     systemctl --user disable --now konsole-tabs-save.timer 2>/dev/null || true
     systemctl --user disable --now konsole-web.service 2>/dev/null || true
     # konsole-live stays loaded in the tabs that use it, removing the file does not close them
     rm -f "$HOME/.local/bin/konsole-web" "$HOME/.local/bin/konsole-live" "$UNITS/konsole-web.service"
+    for rc in "$HOME/.zshrc" "$HOME/.bashrc"; do
+        if grep -qsxF "$HEAD" "$rc" && grep -qxF "$TAIL" "$rc"; then
+            text="$(without_block "$rc"; echo .)" && printf '%s' "${text%.}" > "$rc"   # written in place: it may be a link
+        fi
+    done
+    rm -f "$LIVE_TABS"
     conf="${XDG_CONFIG_HOME:-$HOME/.config}/konsole-tabs"
     rm -rf "$SHARE/web"
     rm -f "$conf/web-token"
@@ -48,6 +60,22 @@ install -Dm755 konsole-tabs "$BIN"
 install -Dm755 konsole-live "$HOME/.local/bin/konsole-live"
 install -Dm644 systemd/konsole-tabs-save.service "$UNITS/konsole-tabs-save.service"
 install -Dm644 systemd/konsole-tabs-save.timer "$UNITS/konsole-tabs-save.timer"
+
+if [[ -n "$tabs" ]]; then
+    case "$(basename "${SHELL:-}")" in
+        zsh) rc="$HOME/.zshrc" ;;
+        bash) rc="$HOME/.bashrc" ;;
+        *) echo "--live-tabs works with zsh and bash only" >&2; exit 2 ;;
+    esac
+    if ! grep -qsxF "$HEAD" "$rc"; then
+        [[ -e "$rc" ]] && cp -p "$rc" "$rc.before-konsole-tabs"
+        text="$(cat "$rc" 2>/dev/null; echo .)"
+        { cat shell/live-tabs.sh
+        printf '%s' "${text%.}"; } > "$rc"
+    fi
+    mkdir -p "$(dirname "$LIVE_TABS")"
+    touch "$LIVE_TABS"
+fi
 
 mkdir -p "$(dirname "$AUTOSTART")"
 cat > "$AUTOSTART" <<EOF

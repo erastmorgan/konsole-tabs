@@ -5,6 +5,13 @@
 #   tests/run.sh ui               the page in headless Chrome (node 22+); screenshots stay in ~/.cache/konsole-tabs-shots
 set -euo pipefail
 cd "$(dirname "$0")/.."
+if [[ "$*" == ui ]]; then
+    code=0
+    tests/run.sh ui tabs & one=$!
+    tests/run.sh ui page || code=$?
+    wait $one || code=$?
+    exit $code
+fi
 base="${XDG_CACHE_HOME:-$HOME/.cache}/konsole-tabs-test"
 mkdir -p "$base"
 dir="$(mktemp -d "$base/XXXXXX")"
@@ -25,7 +32,7 @@ printf 'PATH=$HOME/bin:$PATH\n' > "$dir/home/.zshrc"
 if [[ "${1:-}" == ui ]]; then
     shots="${XDG_CACHE_HOME:-$HOME/.cache}/konsole-tabs-shots"
     mkdir -p "$shots"
-    run=(bash tests/ui.sh "$shots")
+    run=(bash tests/ui.sh "$shots" "${2:-page}")
 else
     run=(python3 -B tests/e2e.py "$@")
 fi

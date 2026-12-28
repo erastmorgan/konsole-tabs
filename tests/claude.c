@@ -6,14 +6,14 @@
 
 int main(void) {
     char typed[200] = "", c;
-    int working = 0;
+    int working = 0, up = 0;
     struct termios t;
     tcgetattr(0, &t);
     cfmakeraw(&t);
     tcsetattr(0, TCSANOW, &t);
     for (;;) {
-        printf("\033[H\033[2J❯ прошлый вопрос\r\n\r\n● Ответ, см. https://example.org/a\r\n\r\n  ⎿  мелкая подпись\r\n"
-               "   12 + добавлено\r\n   13 - удалено\r\n\r\n");
+        printf("\033[H\033[2J❯ прошлый вопрос\r\n\r\n● Ответ, см. https://example.org/a, прокрутка %d\r\n\r\n  ⎿  мелкая подпись\r\n"
+               "   12 + добавлено\r\n   13 - удалено\r\n\r\n", up);
         for (int i = 0; i < 40; i++) printf("─");
         printf("\r\n❯\302\240%s\r\n", typed);
         for (int i = 0; i < 40; i++) printf("─");
@@ -21,7 +21,11 @@ int main(void) {
         fflush(stdout);
         if (read(0, &c, 1) != 1) pause();
         size_t n = strlen(typed);
-        if (c == 27) { read(0, &c, 1); read(0, &c, 1); }   /* an arrow */
+        if (c == 27) {   /* an arrow or the wheel */
+            char seq[40] = "";
+            for (int i = 0; i < 39 && read(0, &c, 1) == 1; ) { seq[i++] = c; if (i > 1 && c >= '@') break; }
+            up += !strncmp(seq, "[<64;", 5) - !strncmp(seq, "[<65;", 5);
+        }
         else if (c == '~') working = !working;
         else if (c == 127) { if (n) typed[n - 1] = 0; }
         else if (c == '\r') typed[0] = 0;
