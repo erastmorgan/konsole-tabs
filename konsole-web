@@ -3,6 +3,7 @@
 
   konsole-web [serve] [--listen ADDR] [--port N] [--allow-host NAME]   run the server (127.0.0.1:7690)
               [--device NAME]            accept connections that arrive on this interface only
+              [--from NET]               accept connections from this address or network only, can be repeated
               [--no-token]               let everyone who can reach the address in, without signing in
   konsole-web url [the same options]                                   print the sign-in link
   konsole-web reset-token                                              make old links and sign-ins invalid
@@ -17,6 +18,7 @@ import hashlib
 import hmac
 import importlib.machinery
 import importlib.util
+import ipaddress
 import json
 import os
 import queue
@@ -997,6 +999,7 @@ class Handler(BaseHTTPRequestHandler):
 class Server(ThreadingHTTPServer):
     daemon_threads = True
     device = None
+    sources = ()
     beat = 0
 
     def service_actions(self):   # called by serve_forever twice a second
@@ -1007,6 +1010,9 @@ class Server(ThreadingHTTPServer):
         if self.device:
             self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, self.device.encode())
         super().server_bind()
+
+    def verify_request(self, request, client_address):
+        return not self.sources or any(ipaddress.ip_address(client_address[0]) in net for net in self.sources)
 
     def finish_request(self, request, client_address):
         request.settimeout(60)
@@ -1054,7 +1060,7 @@ def main():
         opt = args.pop(0)
         if opt == "--no-token":
             Handler.token_needed = False
-        elif opt in ("--listen", "--port", "--allow-host", "--device") and args:
+        elif opt in ("--listen", "--port", "--allow-host", "--device", "--from") and args:
             val = args.pop(0)
             if opt == "--listen":
                 listen = val
@@ -1062,6 +1068,8 @@ def main():
                 port = int(val)
             elif opt == "--device":
                 Server.device = val
+            elif opt == "--from":
+                Server.sources += (ipaddress.ip_network(val),)
             else:
                 name = val.lower()
                 hosts.add(name)

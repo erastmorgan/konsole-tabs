@@ -461,6 +461,24 @@ class OpenAccess(unittest.TestCase):
             got += part
         self.assertIn(b'"hello"', got)
 
+    def test_only_given_sources(self):
+        port = 23000 + os.getpid() % 2000
+        proc = subprocess.Popen([sys.executable, "-B", f"{REPO}/konsole-web", "--listen", "0.0.0.0", "--port", str(port),
+                                 "--no-token", "--from", "127.0.0.2", "--from", "127.0.1.0/24"])
+        self.addCleanup(lambda: (proc.kill(), proc.wait()))
+
+        def ask(source):
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=5, source_address=(source, 0)) as s:
+                    s.sendall(f"GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n".encode())
+                    return s.recv(20)
+            except OSError:
+                return b""
+        until("server", lambda: b"200" in ask("127.0.0.2"))
+        self.assertIn(b"200", ask("127.0.1.7"))
+        self.assertEqual(b"", ask("127.0.0.1"))
+        self.assertEqual(b"", ask("127.0.0.3"))
+
 
 class Live(unittest.TestCase):
     """The relay must behave like the shell it wraps. No Konsole here, only a terminal pair."""

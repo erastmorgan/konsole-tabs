@@ -101,7 +101,7 @@ ExecStart=%h/.local/bin/konsole-web --listen 10.0.0.5
 
 The traffic is not encrypted by the server, so do that only inside a VPN or another protected network.
 `konsole-web url` prints the link when it gets the same options. `--device NAME` accepts connections of one
-network interface only. `--no-token` removes the sign-in: everyone who can reach the address controls your
+network interface only, `--from NET` (can be repeated) of these addresses only. `--no-token` removes the sign-in: everyone who can reach the address controls your
 account.
 
 Requires the Python module `dbus` and, in `~/.config/konsolerc`:
