@@ -154,19 +154,20 @@ const widthOf = c => /\p{M}|[\u200b-\u200f\ufe0f]/u.test(c) ? 0 : /[\u1100-\u115
 
 // Breaks a line (it may hold colours) into parts not wider than cols; hard = at any character, not between words
 function wrap(line, cols, hard) {
-  const plain = line.replace(/\x1b\[[\d;]*m/g, "").trimEnd();
+  line = line.replace(/\s+((?:\x1b\[[\d;]*m)*)$/, "$1");   // a space past the edge would replace the last letter
+  const plain = line.replace(/\x1b\[[\d;]*m/g, "");
   let size = 0;
   for (const c of plain) size += widthOf(c);
   if (/^\s*[─━═╌]{10}/.test(plain)) {   // a rule stays one line
     let left = cols;
     return [line.replace(/\x1b\[[\d;]*m|./gu, c => c[0] === "\x1b" || (left -= widthOf(c)) >= 0 ? c : "")];
   }
-  if (size <= cols) return [line.replace(/\s+$/, "")];
+  if (size <= cols) return [line];
   if (!hard) line = line.replace(/(\S) {4,}(?=\S)/g, "$1  ");
   const hang = hard ? 0 : Math.min(plain.match(/^\s*(?:(?:[●•⏺❯›⎿*-]|\d+[.)])\s+)?/)[0].length, cols >> 2);
   const out = [];
   let part = "", w = 0, space = -1, after = 0;   // where the last space of the part is, and the width up to it
-  for (const c of line.replace(/\s+$/, "").match(/\x1b\[[\d;]*m|./gu) || []) {
+  for (const c of line.match(/\x1b\[[\d;]*m|./gu) || []) {
     if (c[0] === "\x1b") { part += c; continue; }
     const n = widthOf(c);
     if (w + n > cols) {
