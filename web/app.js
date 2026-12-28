@@ -104,6 +104,11 @@ const CLAUDE = {text: "38;2;255;255;255", grey: "38;2;168;168;168", edge: "38;2;
   auto: "38;2;255;193;7", "accept edits": "38;2;175;135;255", plan: "38;2;72;150;140", bypass: "38;2;255;107;128"};
 const PLAIN = {text: "39", grey: "2", edge: "36", busy: "33", done: "32", auto: "33", "accept edits": "35", plan: "36", bypass: "31"};
 
+// What an agent shows in its empty input field. Without colours it differs from typed text by the words only
+const HINTS = {claude: /^❯\s(Try "|Press )/,
+  codex: /^›\s(Ask Codex to do anything|Ask a follow-up question|Explain this codebase|Summarize recent commits|Implement \{feature\}|Find and fix a bug in @filename|Write tests for @filename|Improve documentation in @filename|Run \/review on my current changes|Use \/skills to list available skills)\s*$/};
+const isHint = (line, agent) => !!HINTS[agent]?.test(line || "");
+
 function decorate(lines, agent) {
   const out = lines.map(l => l.replace(/[\x00-\x1f\x7f-\x9f]/g, " ")), bg = Array(lines.length).fill(""), last = out.findLastIndex(l => l.trim());
   if (!agent) return {out, bg, row: last};
@@ -129,7 +134,7 @@ function decorate(lines, agent) {
   for (let i = 0; i <= last; i++) {
     const l = out[i];
     if (from >= 0 && i >= from && i <= to) {
-      if (rule(i)) paint(i, c.edge); else { bg[i] = field; paint(i, c.text); }
+      if (rule(i)) paint(i, c.edge); else { bg[i] = field; if (i === row && isHint(l, agent)) out[i] = on(c.text, l.slice(0, 2)) + on(c.grey, l.slice(2)); else paint(i, c.text); }
       continue;
     }
     if (to >= 0 && i > to) {   // "⏵⏵ auto mode on" has the colour of the mode, the rest of the line is grey
@@ -326,8 +331,7 @@ class Pane {
 
   typedText(line, agent, bg) {
     const typed = agent ? line.replace(/\s+$/, "") : line, start = agent ? 2 : 0;
-    const hint = agent === "codex" && !this.typed || agent === "claude" && /^❯\s(Try "|Press )/.test(line);
-    const body = (hint ? line.slice(0, 2) : typed.padEnd(start)).replace(/[\x00-\x1f\x7f-\x9f]/g, " ");
+    const body = (isHint(line, agent) ? line.slice(0, 2) : typed.padEnd(start)).replace(/[\x00-\x1f\x7f-\x9f]/g, " ");
     const left = Math.min(this.left || 0, Math.max(0, [...body].length - start));
     return {body, left, colour: agent ? (bg || "") + `\x1b[${agent === "claude" && bg.endsWith(";237m") ? CLAUDE.text : "39"}m` : ""};
   }
@@ -373,8 +377,8 @@ class Pane {
 
   // Text mode: Konsole does not tell where the cursor is, so the arrows are counted here
   follow(raw) {
-    if (raw === "\r" || raw === "\x03" || raw === "\x15") { this.typed = false; this.left = 0; return; }
-    if (/^[^\x00-\x1f\x7f]/.test(raw) || raw.startsWith("\x1b[200~")) this.typed = true;
+    if (raw === "\r" || raw === "\x03" || raw === "\x15") { this.left = 0; return; }
+    if (isHint(this.typedLine, this.info?.agent) && raw.startsWith("\x1b")) return;   // nothing to move in
     const left = this.left || 0;
     if (/^\x1b[[O]D$/.test(raw)) this.left = left + 1;
     else if (/^\x1b[[O]C$/.test(raw)) this.left = Math.max(0, left - 1);

@@ -189,6 +189,12 @@ try {
     if ([320, 390, 844].includes(w)) await shot("phone-text-" + w);
   }
   check("text tab: every phone size fits", !wrong.length, JSON.stringify(wrong));
+  check("the hint of an empty field is not typed text", await js(`(() => {
+    const at = (line, agent) => { const p = Object.create(Pane.prototype); return [...p.typedText(line, agent, "").body].length; };
+    const look = line => { const d = decorate(["• ответ", "", "", line, "", "  модель · каталог"], "codex"); return d.row === 3 && /\\x1b\\[2mAsk Codex to do anything/.test(d.out[3]); };
+    return at("› Ask Codex to do anything   ", "codex") === 2 && at("› Ask Codex to do anything else", "codex") === 31 && at("› мой текст", "codex") === 11 && at("❯ Try \\"fix\\"", "claude") === 2
+      && look("› Ask Codex to do anything") && !look("› Ask Codex to do anything else");
+  })()`));
   check("long lines are broken", await js(`(() => {
     const show = (...a) => wrap(...a).map(x => x.replace(/\\x1b\\[[\\d;]*m/g, "")), text = "● " + "слово ".repeat(30).trim(), parts = show(text, 40);
     return parts.length > 4 && parts.every(p => p.length <= 40) && parts.slice(1).every(p => p.startsWith("  слово")) && parts.join(" ").replace(/\\s+/g, " ") === text
