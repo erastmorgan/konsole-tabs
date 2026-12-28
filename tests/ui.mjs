@@ -169,6 +169,17 @@ try {
   for (let i = 0; i < 3; i++) await mouse("mouseWheel", ex, ey, {deltaX: 0, deltaY: -100});
   await until("the wheel reaches the agent", `/прокрутка [1-9]/.test(${SCREEN})`);
   check("typed text stays while scrolling", await js(has("abcd")));
+  const field = `(() => { const p = current(), b = p.term.buffer.active, l = b.getLine(b.baseY + b.cursorY); return {text: l.translateToString(true), x: b.cursorX, dim: !!l.getCell(3)?.isDim() || l.getCell(3)?.getFgColor() === 0xa8a8a8}; })()`;
+  for (let i = 0; i < 4; i++) { await press("ArrowRight", "ArrowRight", 39); await press("Backspace", "Backspace", 8, "\b"); }
+  await until("the agent suggests a message", has("Продолжай работу"));
+  await sleep(300);
+  const idea = await js(field);
+  await press("ArrowLeft", "ArrowLeft", 37);
+  await type("abcd"); await until("typed over it", `${has("abcd")} && !${has("Продолжай")}`);
+  await sleep(300);
+  const over = await js(field);
+  check("a suggested message is not typed text", idea.x === 2 && idea.dim && over.x === 6 && !over.dim, JSON.stringify([idea, over]));
+  await press("ArrowLeft", "ArrowLeft", 37); await sleep(200);
   const empty = [];
   for (const [w, h] of [[1440, 900], [1280, 1000], [1920, 1080], [390, 740]]) {
     await size(w, h); await sleep(400);
@@ -185,12 +196,12 @@ try {
   for (const [w, h] of phones) {
     await size(w, h); await sleep(350);
     const r = await js(`(() => { const p = current(), b = p.term.buffer.active, l = b.getLine(b.baseY + b.cursorY).translateToString(true); return {aside: ${aside}, font: p.term.options.fontSize, input: l, x: b.cursorX, low: p.box.scrollHeight - p.box.clientHeight - p.box.scrollTop, narrow: p.narrow, free: p.box.getBoundingClientRect().bottom - p.box.querySelector(".xterm-screen").getBoundingClientRect().bottom, last: b.getLine(b.length - 1).translateToString(true), stage: p.box.clientHeight}; })()`);
-    if (r.aside.length || r.font < 9 || !/^❯\sabcd/.test(r.input) || r.x !== 5 || r.low > 2 || r.narrow && (!/agents/.test(r.last) || r.free > 26) || r.stage < 120) wrong.push([w, h, r]);
+    if (r.aside.length || r.font < 9 || !/^❯\sabcd/.test(r.input) || r.x !== 5 || r.low > 2 || r.narrow && (!/mode|shell|hooks/.test(r.last) || r.free > 26) || r.stage < 120) wrong.push([w, h, r]);
     if ([320, 390, 844].includes(w)) await shot("phone-text-" + w);
   }
   check("text tab: every phone size fits", !wrong.length, JSON.stringify(wrong));
   check("the hint of an empty field is not typed text", await js(`(() => {
-    const at = (line, agent) => { const p = Object.create(Pane.prototype); return [...p.typedText(line, agent, "").body].length; };
+    const at = (line, agent) => { const p = Object.create(Pane.prototype); p.hint = decorate(agent === "codex" ? ["•", "", line, "", "  модель"] : ["●", "─".repeat(20), line, "─".repeat(20), "  auto mode on"], agent).hint; return [...p.typedText(line, agent, "").body].length; };
     const look = line => { const d = decorate(["• ответ", "", "", line, "", "  модель · каталог"], "codex"); return d.row === 3 && /\\x1b\\[2mAsk Codex to do anything/.test(d.out[3]); };
     return at("› Ask Codex to do anything   ", "codex") === 2 && at("› Ask Codex to do anything else", "codex") === 31 && at("› мой текст", "codex") === 11 && at("❯ Try \\"fix\\"", "claude") === 2
       && look("› Ask Codex to do anything") && !look("› Ask Codex to do anything else");

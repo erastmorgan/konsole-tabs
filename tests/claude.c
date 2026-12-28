@@ -6,7 +6,7 @@
 
 int main(void) {
     char typed[200] = "", c;
-    int working = 0, up = 0;
+    int working = 0, up = 0, said = 0;
     struct termios t;
     tcgetattr(0, &t);
     cfmakeraw(&t);
@@ -15,9 +15,10 @@ int main(void) {
         printf("\033[H\033[2J❯ прошлый вопрос\r\n\r\n● Ответ, см. https://example.org/a, прокрутка %d\r\n\r\n  ⎿  мелкая подпись\r\n"
                "   12 + добавлено\r\n   13 - удалено\r\n\r\n", up);
         for (int i = 0; i < 40; i++) printf("─");
-        printf("\r\n❯\302\240%s\r\n", typed);
+        if (typed[0]) said = 1;
+        printf("\r\n❯\302\240%s\r\n", typed[0] || !said ? typed : "\033[2mПродолжай работу\033[0m");   /* it suggests a message */
         for (int i = 0; i < 40; i++) printf("─");
-        printf("\r\n  ⏵⏵ auto mode on (shift+tab to cycle)%s · ← 2 agents\r\n", working ? " · esc to interrupt" : "");
+        printf("\r\n  ⏵⏵ auto mode on (shift+tab to cycle)%s · %s\r\n", working ? " · esc to interrupt" : "", typed[0] ? "1 shell, 2 hooks" : "← 2 agents");
         fflush(stdout);
         if (read(0, &c, 1) != 1) pause();
         size_t n = strlen(typed);

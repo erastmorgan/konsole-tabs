@@ -107,7 +107,6 @@ const PLAIN = {text: "39", grey: "2", edge: "36", busy: "33", done: "32", auto: 
 // What an agent shows in its empty input field. Without colours it differs from typed text by the words only
 const HINTS = {claude: /^❯\s(Try "|Press )/,
   codex: /^›\s(Ask Codex to do anything|Ask a follow-up question|Explain this codebase|Summarize recent commits|Implement \{feature\}|Find and fix a bug in @filename|Write tests for @filename|Improve documentation in @filename|Run \/review on my current changes|Use \/skills to list available skills)\s*$/};
-const isHint = (line, agent) => !!HINTS[agent]?.test(line || "");
 
 function decorate(lines, agent) {
   const out = lines.map(l => l.replace(/[\x00-\x1f\x7f-\x9f]/g, " ")), bg = Array(lines.length).fill(""), last = out.findLastIndex(l => l.trim());
@@ -130,11 +129,13 @@ function decorate(lines, agent) {
       row = to - 1;
     }
   }
+  // Claude Code also suggests the next message, in any words; it shows "← 2 agents" only while nothing is typed
+  const hint = row >= 0 && (HINTS[agent].test(lines[row]) || agent === "claude" && row === from + 1 && lines.slice(to + 1).some(l => /[·)] ← /.test(l)));
   let mine = false;
   for (let i = 0; i <= last; i++) {
     const l = out[i];
     if (from >= 0 && i >= from && i <= to) {
-      if (rule(i)) paint(i, c.edge); else { bg[i] = field; if (i === row && isHint(l, agent)) out[i] = on(c.text, l.slice(0, 2)) + on(c.grey, l.slice(2)); else paint(i, c.text); }
+      if (rule(i)) paint(i, c.edge); else { bg[i] = field; if (i === row && hint) out[i] = on(c.text, l.slice(0, 2)) + on(c.grey, l.slice(2)); else paint(i, c.text); }
       continue;
     }
     if (to >= 0 && i > to) {   // "⏵⏵ auto mode on" has the colour of the mode, the rest of the line is grey
@@ -152,7 +153,7 @@ function decorate(lines, agent) {
     else if (/^[●•⏺] [\w-]+\(/.test(l)) out[i] = on(c.done, l[0]) + on(c.text, l.slice(1));   // a tool
     else paint(i, c.text);
   }
-  return {out, bg, row};
+  return {out, bg, row, hint};
 }
 
 const widthOf = c => /\p{M}|[\u200b-\u200f\ufe0f]/u.test(c) ? 0 : /[\u1100-\u115f\u2e80-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe30-\ufe6f\uff00-\uff60\uffe0-\uffe6]|\p{Emoji_Presentation}/u.test(c) ? 2 : 1;
@@ -312,7 +313,9 @@ class Pane {
     const old = this.lines, rows = this.rows;
     this.lines = lines;
     const agent = this.info?.agent, shell = agent || /^(zsh|bash|fish)$/.test(this.info?.program || "");
-    const {out: text, bg, row} = decorate(lines.slice(0, rows), agent);
+    const {out: text, bg, row, hint} = decorate(lines.slice(0, rows), agent);
+    this.hint = hint;
+    if (hint) this.left = 0;
     if (lines[row] !== this.typedLine && !this.moved) this.left = 0;
     if (lines[row] !== this.typedLine) this.moved = false;
     this.typedLine = lines[row];
@@ -331,7 +334,7 @@ class Pane {
 
   typedText(line, agent, bg) {
     const typed = agent ? line.replace(/\s+$/, "") : line, start = agent ? 2 : 0;
-    const body = (isHint(line, agent) ? line.slice(0, 2) : typed.padEnd(start)).replace(/[\x00-\x1f\x7f-\x9f]/g, " ");
+    const body = (this.hint ? line.slice(0, 2) : typed.padEnd(start)).replace(/[\x00-\x1f\x7f-\x9f]/g, " ");
     const left = Math.min(this.left || 0, Math.max(0, [...body].length - start));
     return {body, left, colour: agent ? (bg || "") + `\x1b[${agent === "claude" && bg.endsWith(";237m") ? CLAUDE.text : "39"}m` : ""};
   }
@@ -378,7 +381,7 @@ class Pane {
   // Text mode: Konsole does not tell where the cursor is, so the arrows are counted here
   follow(raw) {
     if (raw === "\r" || raw === "\x03" || raw === "\x15") { this.left = 0; return; }
-    if (isHint(this.typedLine, this.info?.agent) && raw.startsWith("\x1b")) return;   // nothing to move in
+    if (this.hint && raw.startsWith("\x1b")) return;   // nothing to move in
     const left = this.left || 0;
     if (/^\x1b[[O]D$/.test(raw)) this.left = left + 1;
     else if (/^\x1b[[O]C$/.test(raw)) this.left = Math.max(0, left - 1);
