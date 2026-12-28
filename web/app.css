@@ -18,7 +18,8 @@ input[type=checkbox] { accent-color: var(--accent); }
 
 #side { width: 270px; flex: none; display: flex; flex-direction: column; background: var(--panel); border-right: 1px solid var(--line); }
 #side header { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 10px; }
-#host { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#window { flex: 1; min-width: 0; text-overflow: ellipsis; }
+#new-window { flex: none; margin-left: auto; }
 #side footer { padding: 10px; border-top: 1px solid var(--line); display: grid; gap: 8px; color: var(--dim); font-size: 13px; }
 #side footer button { color: var(--text); }
 #windows { flex: 1; overflow-y: auto; padding-bottom: 8px; }
@@ -55,7 +56,8 @@ body:is([data-tabs=top], [data-tabs=bottom]) main { min-height: 0; }
 body:is([data-tabs=top], [data-tabs=bottom]) #side {
   width: auto; max-width: 100%; flex-direction: row; align-items: stretch; border-right: 0;
   & header { padding: 4px 8px; flex: none; }
-  & #host, & footer { display: none; }
+  & footer { display: none; }
+  & #window { width: 190px; }
   & #windows { display: flex; overflow: auto hidden; padding: 4px 0; min-width: 0; scrollbar-width: thin; }
   & .win { flex: none; padding: 0 4px 0 10px; border-left: 1px solid var(--line); }
   & .tab { flex: none; max-width: 240px; margin: 0 2px; }

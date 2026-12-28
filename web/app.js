@@ -358,6 +358,7 @@ const same = (a, b) => !!a && !!b && a.svc === b.svc && a.sid === b.sid;
 const at = (w, sid) => ({svc: w.svc, win: w.id, sid, pid: w.sessions[sid]?.pid});
 const winKey = w => w.svc + "#" + w.id;
 const leaves = n => typeof n === "number" ? [n] : n.items.flatMap(leaves);
+const windowOf = a => a && (windows || []).find(w => w.svc === a.svc && w.sessions[a.sid]);
 const allTabs = () => (windows || []).flatMap(w => w.tabs.map(tab => ({w, tab, ids: leaves(tab)})));
 const find = a => a && allTabs().find(t => t.w.svc === a.svc && t.ids.includes(a.sid));
 
@@ -386,7 +387,7 @@ function select(svc, sid, focus = true) {
 }
 
 function step(d) {
-  const list = allTabs(), i = list.findIndex(t => t === undefined || (active && t.w.svc === active.svc && t.ids.includes(active.sid)));
+  const here = windowOf(active), list = allTabs().filter(t => t.w === here), i = list.findIndex(t => t === undefined || (active && t.w.svc === active.svc && t.ids.includes(active.sid)));
   if (list.length) { const t = list[(i + d + list.length) % list.length]; select(t.w.svc, t.ids[0]); }
 }
 
@@ -446,13 +447,37 @@ let clicked = "", pressed = false;                                       // rebu
 $("windows").addEventListener("pointerdown", () => pressed = true);
 for (const type of ["pointerup", "pointercancel"]) addEventListener(type, () => { if (pressed) setTimeout(() => { pressed = false; render(); }); });
 
+// The list of windows next to "+ Окно"; below it are the tabs of the chosen one
+const lastTab = {};   // window -> its tab that was open here
+function renderWindows(here) {
+  const list = $("window"), names = windows.map((w, i) => [winKey(w), `${i + 1}. ${w.sessions[w === here?.w ? active.sid : w.current]?.title || "Окно"} (${w.tabs.length})`]);
+  const sign = JSON.stringify(names);
+  list.hidden = !windows.length;
+  if (here) lastTab[winKey(here.w)] = active.sid;
+  if (sign !== list.dataset.sign) {
+    list.dataset.sign = sign;
+    list.replaceChildren(...names.map(([value, name]) => new Option(name, value)));
+  }
+  const now = here ? winKey(here.w) : "";
+  if (list.value !== now) list.value = now;
+  list.title = list.selectedOptions[0]?.textContent || "";
+}
+$("window").onchange = e => {
+  const w = windows.find(w => winKey(w) === e.target.value);
+  if (!w) return;
+  const side = document.body.classList.contains("side"), sid = lastTab[winKey(w)];
+  select(w.svc, w.sessions[sid] ? sid : w.current);
+  document.body.classList.toggle("side", side);           // on a phone the tabs of the window are chosen next
+};
+
 function renderSide(here) {
   if (pressed) return;
+  renderWindows(here);
   const nav = $("windows"), top = nav.scrollTop, left = nav.scrollLeft;
   const focused = document.activeElement?.dataset?.id;
-  nav.replaceChildren(...windows.flatMap((w, i) => [
+  nav.replaceChildren(...(here ? [here.w] : []).flatMap(w => [
     el("div", {className: "win"},
-      el("span", {textContent: windows.length > 1 ? `Окно ${i + 1}` : "Окно"}),
+      el("span", {textContent: "Вкладки"}),
       el("button", {textContent: "+", title: "Новая вкладка", ariaLabel: "Новая вкладка", onclick: () => newTab(w)}),
       el("button", {textContent: "⋯", title: "Действия с окном", ariaLabel: "Действия с окном", onclick: e => windowMenu(e, w)})),
     ...w.tabs.map(tab => {

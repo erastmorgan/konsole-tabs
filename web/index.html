@@ -9,13 +9,14 @@
 <body>
 <aside id="side">
   <header>
-    <strong id="host">Konsole</strong>
+    <select id="window" aria-label="Окно Konsole" hidden></select>
     <button id="new-window" title="Открыть новое окно Konsole на компьютере">+ Окно</button>
   </header>
-  <nav id="windows" aria-label="Окна и вкладки"></nav>
+  <nav id="windows" aria-label="Вкладки окна"></nav>
   <footer>
     <button id="restore">Восстановить вкладки…</button>
     <label><input type="checkbox" id="sync"> Переключать вкладку и на компьютере</label>
+    <span>Компьютер: <span id="host"></span></span>
   </footer>
 </aside>
 <main>

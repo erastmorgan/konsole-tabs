@@ -204,7 +204,7 @@ try {
   await shot("restore");
 
   // every width: nothing sticks out, with and without the dialog
-  const over = `[...document.querySelectorAll("#bar button, #title, dialog[open], #side, #dialog button")].filter(e => { const r = e.getBoundingClientRect();
+  const over = `[...document.querySelectorAll("#bar button, #side header *, #title, dialog[open], #side, #dialog button")].filter(e => { const r = e.getBoundingClientRect();
     return r.width && (r.right > innerWidth + 1 || r.left < -1 || r.bottom > innerHeight + 1); }).map(e => e.id || e.textContent)`;
   const widths = [360, 375, 390, 768, 1024, 1280, 1366, 1440, 1470, 1600, 1920, 2560];
   const bad = [];
@@ -272,6 +272,30 @@ try {
   await click(`"#more"`); await click(byText("#menu button", "Переименовать"));
   await clearField(); await type("Тихая"); await press("Enter", "Enter", 13, "\r");
   await until("rename of a silent tab", `document.getElementById("title").textContent === "Тихая"`, 4000);
+
+  // several windows: a list next to the button that opens a new one, below it the tabs of the chosen window
+  const first = await js("active.sid"), shownTabs = `document.querySelectorAll(".tab").length`, before = await js(shownTabs);
+  await click(`"#new-window"`);
+  await until("second window", `windows.length === 2 && document.getElementById("window").options.length === 2 && ${shownTabs} === 1`);
+  check("the new window is chosen in the list", await js(`document.getElementById("window").selectedIndex === windows.findIndex(w => w === windowOf(active)) && !windowOf(active).sessions[${first}] || windowOf(active).svc !== ${JSON.stringify(svc)}`));
+  await shot("windows");
+  const choose = n => js(`(() => { const l = document.getElementById("window"); l.selectedIndex = ${n}; l.dispatchEvent(new Event("change")); })()`);
+  const old = await js(`windows.findIndex(w => w.svc === ${JSON.stringify(svc)} && w.sessions[${first}])`);
+  await choose(old);
+  await until("back in the first window", `active.svc === ${JSON.stringify(svc)} && active.sid === ${first} && ${shownTabs} === ${before}`);
+  check("focus after choosing a window", await js(focused));
+  await size(390, 740); await sleep(300);
+  await click(`"#toggle"`);
+  await choose(1 - old);
+  await sleep(300);
+  check("on a phone the list of tabs stays open", await js(`document.body.classList.contains("side") && ${shownTabs} === 1`));
+  await shot("windows-390");
+  await size(1440);
+  await click(`".win button:last-child"`); await click(byText("#menu button", "Закрыть окно"));
+  await until("question", `document.getElementById("dialog").open`);
+  await click(`"#dialog-form [value=ok]"`);
+  await until("one window again", `windows.length === 1 && ${shownTabs} === ${before}`);
+  await js(`select(${JSON.stringify(svc)}, ${first})`);
 
   // a double click on the cross closes one tab only
   for (let i = 0; i < 2; i++) { await click(`".win button"`); await click(`"#dialog-form [value=ok]"`); await sleep(1500); }
