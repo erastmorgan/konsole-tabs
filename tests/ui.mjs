@@ -192,7 +192,8 @@ try {
   check("long lines are broken", await js(`(() => {
     const show = (...a) => wrap(...a).map(x => x.replace(/\\x1b\\[[\\d;]*m/g, "")), text = "● " + "слово ".repeat(30).trim(), parts = show(text, 40);
     return parts.length > 4 && parts.every(p => p.length <= 40) && parts.slice(1).every(p => p.startsWith("  слово")) && parts.join(" ").replace(/\\s+/g, " ") === text
-      && show("─".repeat(190), 40).join("") === "─".repeat(40) && show("x".repeat(95), 40).map(p => p.length).join() === "40,40,15"
+      && show("─".repeat(190), 40).join("") === "─".repeat(40) && show("\\x1b[31m" + "y".repeat(40) + " ".repeat(200) + "\\x1b[0m", 40).join("|") === "y".repeat(40)
+      && show("x".repeat(95), 40).map(p => p.length).join() === "40,40,15"
       && show("漢".repeat(30), 41, true).map(p => p.length).join() === "20,10" && show("\\x1b[31m" + "ab ".repeat(20) + "\\x1b[0m", 10).every(p => p.length <= 10);
   })()`));
   await size(1440);
