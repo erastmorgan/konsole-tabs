@@ -340,6 +340,11 @@ class Pane {
       if (i === row) first = rows.length;
       wrap(text[i], cols, i === row).forEach((part, n) => add(part, n ? "" : "\x1b[0m" + (bg[i] || "")));
     }
+    if (agent) {   // the input field stands at the bottom of the page, the free space is above the conversation
+      const free = Math.max(0, this.pageRows - rows.length);
+      rows.unshift(...Array(free).fill(["", "\x1b[0m"]));
+      first += free;
+    }
     let end = "";
     if (shell && row >= 0) {
       const {body, left} = this.typedText(line, agent, bg[row]), before = [...body].slice(0, [...body].length - left).join("");

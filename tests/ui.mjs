@@ -184,8 +184,8 @@ try {
   const wrong = [];
   for (const [w, h] of phones) {
     await size(w, h); await sleep(350);
-    const r = await js(`(() => { const p = current(), b = p.term.buffer.active, l = b.getLine(b.baseY + b.cursorY).translateToString(true); return {aside: ${aside}, font: p.term.options.fontSize, input: l, x: b.cursorX, low: p.box.scrollHeight - p.box.clientHeight - p.box.scrollTop, stage: p.box.clientHeight}; })()`);
-    if (r.aside.length || r.font < 9 || !/^❯\sabcd/.test(r.input) || r.x !== 5 || r.low > 2 || r.stage < 120) wrong.push([w, h, r]);
+    const r = await js(`(() => { const p = current(), b = p.term.buffer.active, l = b.getLine(b.baseY + b.cursorY).translateToString(true); return {aside: ${aside}, font: p.term.options.fontSize, input: l, x: b.cursorX, low: p.box.scrollHeight - p.box.clientHeight - p.box.scrollTop, narrow: p.narrow, last: b.getLine(b.length - 1).translateToString(true), stage: p.box.clientHeight}; })()`);
+    if (r.aside.length || r.font < 9 || !/^❯\sabcd/.test(r.input) || r.x !== 5 || r.low > 2 || r.narrow && !/agents/.test(r.last) || r.stage < 120) wrong.push([w, h, r]);
     if ([320, 390, 844].includes(w)) await shot("phone-text-" + w);
   }
   check("text tab: every phone size fits", !wrong.length, JSON.stringify(wrong));
