@@ -158,9 +158,10 @@ try {
   await press("ArrowLeft", "ArrowLeft", 37);
   await sleep(300);
   check("the cursor follows the arrows", await cur() === "9,5,true", await cur());
-  const [edge, inside, far, note2, plus, minus, plainText] = [await cell(8, 0), await cell(9, 3), await cell(9, 60), await cell(4, 5), await cell(5, 8), await cell(6, 8), await cell(2, 4)];
-  check("the input field stands out", edge.bold && edge.fg === 6 && inside.bg !== "" && far.bg === inside.bg && plainText.bg === "", JSON.stringify([edge, inside, far, plainText]));
-  check("colours of the agent's text", note2.dim && plus.fg === 2 && minus.fg === 1, JSON.stringify([note2, plus, minus]));
+  const [mode, hint, agents, edge, inside, far, note2, plus, minus, plainText] = [await cell(11, 5), await cell(11, 20), await cell(11, 44), await cell(8, 0), await cell(9, 3), await cell(9, 60), await cell(4, 5), await cell(5, 8), await cell(6, 8), await cell(2, 4)];
+  check("the input field stands out", edge.fg === 0x888888 && inside.bg !== "" && far.bg === inside.bg && plainText.bg === "", JSON.stringify([edge, inside, far, plainText]));
+  check("colours of the agent's text", note2.fg === 0xa8a8a8 && plainText.fg === 0xffffff && plus.fg === 2 && minus.fg === 1, JSON.stringify([note2, plus, minus]));
+  check("the mode has its own colour, the rest of that line is grey", mode.fg === 0xffc107 && hint.fg === 0xa8a8a8 && agents.fg === 0xa8a8a8, JSON.stringify([mode, hint, agents]));
   await shot("agent-text");
   check("the full mode is offered", !(await js(`document.getElementById("mode").hidden`)));
   await click(`"#mode"`);

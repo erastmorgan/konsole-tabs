@@ -17,7 +17,7 @@ int main(void) {
         for (int i = 0; i < 40; i++) printf("─");
         printf("\r\n❯\302\240%s\r\n", typed);
         for (int i = 0; i < 40; i++) printf("─");
-        printf("\r\n  ⏵⏵ auto mode on%s\r\n", working ? " · esc to interrupt" : "");
+        printf("\r\n  ⏵⏵ auto mode on (shift+tab to cycle)%s · ← 2 agents\r\n", working ? " · esc to interrupt" : "");
         fflush(stdout);
         if (read(0, &c, 1) != 1) pause();
         size_t n = strlen(typed);

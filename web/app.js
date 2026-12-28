@@ -99,12 +99,18 @@ const family = () => `"${look.font}", "Hack", Menlo, Consolas, monospace`;
 
 // Konsole gives a tab of the text mode without colours and cursor. The parts of an agent's screen are
 // recognised by their look, so this is an approximation. Returns the lines and where the input is.
+// The colours are those of Claude Code's dark theme; Codex uses the colours of the terminal.
+const CLAUDE = {text: "38;2;255;255;255", grey: "38;2;168;168;168", edge: "38;2;136;136;136", busy: "38;2;215;119;87", done: "38;2;78;186;101",
+  auto: "38;2;255;193;7", "accept edits": "38;2;175;135;255", plan: "38;2;72;150;140", bypass: "38;2;255;107;128"};
+const PLAIN = {text: "39", grey: "2", edge: "36", busy: "33", done: "32", auto: "33", "accept edits": "35", plan: "36", bypass: "31"};
+
 function decorate(lines, agent) {
   const out = lines.map(l => l.replace(/[\x00-\x1f\x7f-\x9f]/g, " ")), bg = Array(lines.length).fill(""), last = out.findLastIndex(l => l.trim());
   if (!agent) return {out, bg, row: last};
   const light = parseInt((look.theme.background || "#000000").slice(1, 3), 16) > 128;
   const field = light ? "\x1b[48;5;254m" : "\x1b[48;5;237m", said = light ? "\x1b[48;5;255m" : "\x1b[48;5;236m";
-  const paint = (i, sgr) => { out[i] = `\x1b[${sgr}m${out[i]}\x1b[22;39m`; };
+  const c = agent === "claude" && !light ? CLAUDE : PLAIN, on = (sgr, s) => `\x1b[${sgr}m${s}\x1b[22;39m`;
+  const paint = (i, sgr) => { out[i] = on(sgr, out[i]); };
   let row = -1, from = -1, to = -1;
   const rule = i => /^─{10}/.test(out[i]);
   if (agent === "claude") {
@@ -123,18 +129,23 @@ function decorate(lines, agent) {
   for (let i = 0; i <= last; i++) {
     const l = out[i];
     if (from >= 0 && i >= from && i <= to) {
-      if (rule(i)) paint(i, "1;36"); else { bg[i] = field; paint(i, "1;39"); }
+      if (rule(i)) paint(i, c.edge); else { bg[i] = field; paint(i, c.text); }
       continue;
     }
-    if (to >= 0 && i > to) { paint(i, "2"); continue; }
+    if (to >= 0 && i > to) {   // "⏵⏵ auto mode on" has the colour of the mode, the rest of the line is grey
+      const m = l.match(/^(\s*(?:⏵⏵|⏸)\s+(auto|accept edits|plan|bypass)\b.*?\bon\b)(.*)$/);
+      out[i] = m ? on(c[m[2]], m[1]) + on(c.grey, m[3]) : on(c.grey, l);
+      continue;
+    }
     mine = /^[❯›] \S/.test(l) || mine && /^ {2}\S/.test(l);
-    if (mine) { bg[i] = said; paint(i, "1;39"); }
+    if (mine) { bg[i] = said; paint(i, c.text); }
     else if (/^\s+\d+ \+/.test(l)) paint(i, "32");
     else if (/^\s+\d+ -/.test(l)) paint(i, "31");
     else if (/^\s*(⚠|■|✗|✘|Error\b)/.test(l)) paint(i, "33");
-    else if (/^\S .*…/.test(l) && !/^[●•⏺]/.test(l)) paint(i, "33");
-    else if (/^\s*[⎿※│└✻]/.test(l) && !/│.*│/.test(l)) paint(i, "2");
-    else out[i] = l.replace(/^[●•⏺]/, "\x1b[1;32m$&\x1b[22;39m").replace(/https?:\/\/[^\s)»>]+/g, "\x1b[34m$&\x1b[39m");
+    else if (/^\S .*…/.test(l) && !/^[●•⏺]/.test(l)) out[i] = l.replace(/^(.*?…)(.*)$/, (_, a, b) => on(c.busy, a) + on(c.grey, b));
+    else if (/^\s*[⎿※│└✻]/.test(l) && !/│.*│/.test(l) || /^ {2}(Ran|Read|Searched|Called|Edited|Wrote|Listed) .*\d/.test(l)) paint(i, c.grey);
+    else if (/^[●•⏺] [\w-]+\(/.test(l)) out[i] = on(c.done, l[0]) + on(c.text, l.slice(1));   // a tool
+    else paint(i, c.text);
   }
   return {out, bg, row};
 }
@@ -247,7 +258,7 @@ class Pane {
       const line = lines[row], typed = agent ? line.replace(/\s+$/, "") : line, start = agent ? 2 : 0;
       const hint = agent === "codex" && !this.typed || agent === "claude" && /^❯\s(Try "|Press )/.test(line);
       const body = hint ? line.slice(0, 2) : typed.padEnd(start), left = Math.min(this.left || 0, Math.max(0, [...body].length - start));
-      const colour = agent ? (bg[row] || "") + "\x1b[1;39m" : "";
+      const colour = agent ? (bg[row] || "") + `\x1b[${agent === "claude" && bg[row].endsWith(";237m") ? CLAUDE.text : "39"}m` : "";
       out += `\x1b[${row + 1};1H${colour}${body.replace(/[\x00-\x1f\x7f-\x9f]/g, " ")}\x1b[0m` + (left ? `\x1b[${left}D` : "") + "\x1b[?25h";
     }
     this.term.write(out);
