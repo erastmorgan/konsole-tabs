@@ -358,11 +358,12 @@ class Web(unittest.TestCase):
         b.wait("agent in a live tab", lambda: any(s["live"] and s["agent"] == "claude" and s["cwd"] == "/usr" for s in got()))
 
     def test_phone_size(self):
-        """A live tab is as wide as the smallest page that shows it, and as Konsole again after that."""
+        """A live tab has the size of the smallest page that shows it, whatever Konsole does, and that of Konsole again after that."""
         b, r = self.b, self.window()
         b.open(41, r["svc"], r["sid"])
         b.wait("shell", lambda: b.out.get(41))
-        shell = kt.tab_pids(int(kt.q(r["svc"], f"/Sessions/{r['sid']}", "processId")), 0, kt.children_map())[0]
+        tab = int(kt.q(r["svc"], f"/Sessions/{r['sid']}", "processId"))
+        shell = kt.tab_pids(tab, 0, kt.children_map())[0]
 
         def size():
             fd = os.open(f"/proc/{shell}/fd/0", os.O_RDONLY | os.O_NOCTTY)
@@ -371,12 +372,26 @@ class Web(unittest.TestCase):
             finally:
                 os.close(fd)
         full = size()
+        outer = os.open(f"/proc/{tab}/fd/0", os.O_RDWR | os.O_NOCTTY)
+        self.addCleanup(os.close, outer)
+        window = lambda cols, rows: termios.tcsetwinsize(outer, (rows, cols))   # as Konsole does when its window changes
         b.send({"t": "fit", "ch": 41, "cols": 30, "rows": 10})
         b.wait("small", lambda: size() == (30, 10))
-        b.send({"t": "fit", "ch": 41, "cols": 999, "rows": 999})
-        b.wait("never larger than Konsole", lambda: size() == full)
-        b.send({"t": "fit", "ch": 41, "cols": 30, "rows": 10})
-        b.wait("small again", lambda: size() == (30, 10))
+        window(70, 20)
+        time.sleep(1.5)
+        self.assertEqual(size(), (30, 10))
+        b.send({"t": "fit", "ch": 41, "cols": 200, "rows": 60})
+        b.wait("larger than Konsole", lambda: size() == (200, 60))
+        b.open(42, r["svc"], r["sid"])
+        b.send({"t": "fit", "ch": 42, "cols": 50, "rows": 30})
+        b.wait("the smallest page", lambda: size() == (50, 30))
+        b.send({"t": "close", "ch": 42})
+        b.wait("one page left", lambda: size() == (200, 60))
+        kt.q(r["svc"], f"/Sessions/{r['sid']}", "sendText", "#")   # typed in Konsole itself
+        b.wait("used in Konsole", lambda: size() == (70, 20))
+        b.type(41, "#")
+        b.wait("used on the page", lambda: size() == (200, 60))
+        window(*full)
         b.send({"t": "close", "ch": 41})   # the phone is gone
         b.wait("as Konsole", lambda: size() == full)
 

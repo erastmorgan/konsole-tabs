@@ -153,9 +153,9 @@ try {
   await type("abcd");
   await until("typed", has("abcd"));
   await sleep(300);
-  const cell = (row, col) => js(`(() => { const c = current().term.buffer.active.getLine(${row}).getCell(${col}); return {fg: c.isFgDefault() ? "" : c.getFgColor(), bg: c.isBgDefault() ? "" : c.getBgColor(), bold: !!c.isBold(), dim: !!c.isDim()}; })()`);
-  const current_rows = await js("current().rows");
-  const cur = () => js(`(() => { const t = current().term, b = t.buffer.active; return [b.cursorY, b.cursorX, !t._core.coreService.isCursorHidden].join(); })()`);
+  const up = await js("current().term.rows") - 12;   // the agent's 12 lines stand at the bottom
+  const cell = (row, col) => js(`(() => { const c = current().term.buffer.active.getLine(${row} + ${up}).getCell(${col}); return {fg: c.isFgDefault() ? "" : c.getFgColor(), bg: c.isBgDefault() ? "" : c.getBgColor(), bold: !!c.isBold(), dim: !!c.isDim()}; })()`);
+  const cur = () => js(`(() => { const t = current().term, b = t.buffer.active; return [b.cursorY - ${up}, b.cursorX, !t._core.coreService.isCursorHidden].join(); })()`);
   check("the cursor is after the typed text", await cur() === "9,6,true", await cur());
   await press("ArrowLeft", "ArrowLeft", 37);
   await sleep(300);
@@ -183,8 +183,8 @@ try {
   const empty = [];
   for (const [w, h] of [[1440, 900], [1280, 1000], [1920, 1080], [390, 740]]) {
     await size(w, h); await sleep(400);
-    const r = await js(`(() => { const p = current().box, s = p.querySelector(".xterm-screen"); return {free: p.getBoundingClientRect().bottom - s.getBoundingClientRect().bottom, row: s.clientHeight / current().rows, over: p.scrollHeight - p.clientHeight, spread: current().term.options.lineHeight}; })()`);
-    if (r.over > 1 || r.free > current_rows * 1.1 + 24 && r.spread < 1.69) empty.push([w, h, r]);
+    const r = await js(`(() => { const p = current().box, s = p.querySelector(".xterm-screen"); return {free: p.getBoundingClientRect().bottom - s.getBoundingClientRect().bottom, row: s.clientHeight / current().term.rows, over: p.scrollHeight - p.clientHeight}; })()`);
+    if (r.over > 1 || r.free > r.row + 12) empty.push([w, h, r]);
     if (h === 1000) await shot("high");
   }
   // phones: lines are broken to the width, nothing scrolls sideways
@@ -195,8 +195,8 @@ try {
   const wrong = [];
   for (const [w, h] of phones) {
     await size(w, h); await sleep(350);
-    const r = await js(`(() => { const p = current(), b = p.term.buffer.active, l = b.getLine(b.baseY + b.cursorY).translateToString(true); return {aside: ${aside}, font: p.term.options.fontSize, input: l, x: b.cursorX, low: p.box.scrollHeight - p.box.clientHeight - p.box.scrollTop, narrow: p.narrow, free: p.box.getBoundingClientRect().bottom - p.box.querySelector(".xterm-screen").getBoundingClientRect().bottom, last: b.getLine(b.length - 1).translateToString(true), stage: p.box.clientHeight}; })()`);
-    if (r.aside.length || r.font < 9 || !/^❯\sabcd/.test(r.input) || r.x !== 5 || r.low > 2 || r.narrow && (!/mode|shell|hooks/.test(r.last) || r.free > 26) || r.stage < 120) wrong.push([w, h, r]);
+    const r = await js(`(() => { const p = current(), b = p.term.buffer.active, l = b.getLine(b.baseY + b.cursorY).translateToString(true); return {aside: ${aside}, font: p.term.options.fontSize, input: l, x: b.cursorX, low: p.box.scrollHeight - p.box.clientHeight - p.box.scrollTop, free: p.box.getBoundingClientRect().bottom - p.box.querySelector(".xterm-screen").getBoundingClientRect().bottom, last: b.getLine(b.length - 1).translateToString(true), stage: p.box.clientHeight}; })()`);
+    if (r.aside.length || r.font < 9 || !/^❯\sabcd/.test(r.input) || r.x !== 5 || r.low > 2 || (!/mode|shell|hooks/.test(r.last) || r.free > 26) || r.stage < 120) wrong.push([w, h, r]);
     if ([320, 390, 844].includes(w)) await shot("phone-text-" + w);
   }
   check("text tab: every phone size fits", !wrong.length, JSON.stringify(wrong));
@@ -215,26 +215,45 @@ try {
   })()`));
   await size(1440);
   check("the terminal reaches the bottom of the page", !empty.length, JSON.stringify(empty));
+  // the size of the Konsole window does not matter to the page
+  const look = () => js(`(() => { const p = current(); return [p.term.options.fontSize, p.term.cols, p.term.rows, Math.round(p.box.querySelector(".xterm-screen").getBoundingClientRect().bottom)].join(); })()`);
+  const window = (id, cols, rows) => execFileSync("stty", ["-F", `/proc/${q(svc, "/Sessions/" + id, "processId")}/fd/0`, "cols", cols, "rows", rows]);
+  const [oldCols, oldRows, was] = [await js("current().cols"), await js("current().rows"), await look()];
+  for (const [cols, rows] of [[60, 20], [250, 70], [oldCols, oldRows]]) {
+    window(ag, cols, rows);
+    await until("Konsole has another size", `current().cols === ${cols} && current().rows === ${rows}`);
+    await sleep(500);
+    check(`text tab: Konsole ${cols}x${rows} changes nothing`, await look() === was, `${was} -> ${await look()}`);
+  }
+  check("broken paragraphs are put together", await js(`(() => {
+    const text = "● " + "слово два ".repeat(20).trim(), narrow = wrap(text, 60), two = ["● раз", "  два", "", "  12 + код", "─".repeat(60)], all = unbreak([...narrow, ...two], 60, 100);
+    return narrow.length > 3 && all[0] === text && all.length === 6 && all.slice(1, 5).join() === two.slice(0, 4).join() && all[5] === "─".repeat(100);
+  })()`));
   await click(`"#more"`); await click(byText("#menu button", "Включить полный режим"));
   await until("question", `document.getElementById("dialog").open`);
   await shot("go-live");
   await click(`"#dialog-form [value=ok]"`);
   await until("the full mode is on", `find(active).w.sessions[${ag}].live && find(active).w.sessions[${ag}].agent === "claude" && ${has("auto mode")}`);
   // a live tab takes the size of the phone while the phone shows it
-  const cramped = [], full = await js("current().tab");
+  const cramped = [], taken = `current().asked === current().cols + " " + current().rows`;
   for (const [w, h] of phones) {
     await size(w, h); await sleep(400);
-    await until("the size is taken at " + w, `current().asked === "0 0" ? current().cols === ${full[0]} : current().asked === current().cols + " " + current().rows`);
+    await until("the size is taken at " + w, taken);
     await sleep(200);
-    const r = await js(`(() => { const p = current(), s = p.box.querySelector(".xterm-screen").getBoundingClientRect(), b = p.box.getBoundingClientRect(); return {aside: ${aside}, font: p.term.options.fontSize, cols: p.cols, rows: p.rows, over: p.box.scrollHeight - p.box.clientHeight, asked: p.asked, line: s.height / p.rows, h: p.box.clientHeight, spread: p.term.options.lineHeight, termrows: p.term.rows}; })()`);
+    const r = await js(`(() => { const p = current(), s = p.box.querySelector(".xterm-screen").getBoundingClientRect(), b = p.box.getBoundingClientRect(); return {aside: ${aside}, font: p.term.options.fontSize, cols: p.cols, rows: p.rows, over: p.box.scrollHeight - p.box.clientHeight, asked: p.asked, line: s.height / p.rows, h: p.box.clientHeight, termrows: p.term.rows}; })()`);
     if (r.aside.length || r.font < 9 || r.over > 1) cramped.push([w, h, r]);
     if ([320, 390, 844].includes(w)) await shot("phone-live-" + w);
   }
   check("live tab: every phone size fits", !cramped.length, JSON.stringify(cramped));
   await size(360, 740);
-  await until("a smaller size on a phone", `current().cols < 60 && current().tab[0] === ${full[0]}`);
+  await until("a smaller size on a phone", `current().cols < 60 && ${taken}`);
   await size(1440);
-  await until("the size of Konsole again", `current().cols === ${full[0]} && current().rows === ${full[1]}`);
+  await until("the size of the page again", `current().cols > 100 && ${taken}`);
+  const wasLive = await look();
+  for (const [cols, rows] of [[60, 20], [250, 70], [oldCols, oldRows]]) {
+    window(ag, cols, rows); await sleep(1300);
+    check(`live tab: Konsole ${cols}x${rows} changes nothing`, await look() === wasLive, `${wasLive} -> ${await look()}`);
+  }
   await click(`"#more"`);
   check("the menu does not offer it again", !(await js(`document.getElementById("menu").textContent.includes("полный режим")`)));
   await press("Escape", "Escape", 27);
@@ -381,6 +400,7 @@ try {
   await cdp("Emulation.setTouchEmulationEnabled", {enabled: true});
   await sleep(500);
   await type("clear; seq 1 200\r"); await sleep(1200);
+  check("the end of the output is shown", await js(`(() => { const b = current().term.buffer.active; return b.baseY > 50 && b.viewportY === b.baseY; })()`));
   const top = await js("current().term.buffer.active.viewportY");
   await cdp("Input.dispatchTouchEvent", {type: "touchStart", touchPoints: [{x: 100, y: 200}]});
   for (let y = 215; y <= 420; y += 15) { await cdp("Input.dispatchTouchEvent", {type: "touchMove", touchPoints: [{x: 100, y}]}); await sleep(16); }

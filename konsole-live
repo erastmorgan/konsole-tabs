@@ -11,7 +11,7 @@ and the shell: everything goes to Konsole unchanged and is also offered on a pri
 Socket frames, both ways: 1 byte type, 4 bytes big-endian length, payload.
   to the client:   S size "cols rows", then those of the Konsole tab | H recent output | O output
   from the client: A attach (S, H and then O follow) | I input | X close the tab
-                    W "cols rows" the most that fits on its screen, "0 0" for no limit
+                    W "cols rows" the size of its screen, "0 0" when it does not show the tab
 
 Processes: Konsole -> guard (the process of the tab) -> relay -> shell. Konsole takes a tab for busy
 when its foreground process group is not the tab's own process, and asks before closing it. So the
@@ -74,6 +74,7 @@ class Relay:
         self.recent = bytearray()
         self.clients = {}
         self.to_child = bytearray()
+        self.on_page = False   # who used the tab last, a page or Konsole itself: that one sets the size
         self.size = self.natural = (24, 80, 0, 0)
         self.place = None
         self.path = os.path.join(sock_dir(), f"{guard}.sock")
@@ -102,12 +103,13 @@ class Relay:
         client.sock.close()
 
     def resize(self):
-        """The size of the Konsole tab, but no more than the smallest screen (a phone) that shows it now."""
+        """The size of the smallest page that shows the tab. Konsole's own size counts when no page shows it, or
+        after something was typed in Konsole itself."""
         natural = get_size(0)
         if not natural[0] or not natural[1]:
             return
-        wants = [c.want for c in self.clients.values() if c.want]
-        size = (min([natural[0], *(w[1] for w in wants)]), min([natural[1], *(w[0] for w in wants)]), *natural[2:])
+        wants = [c.want for c in self.clients.values() if c.want] if self.on_page else []
+        size = (min(w[1] for w in wants), min(w[0] for w in wants), 0, 0) if wants else natural
         if (size, natural) == (self.size, self.natural):
             return
         if size != self.size:
@@ -154,14 +156,15 @@ class Relay:
             del c.inp[:5 + size]
             if kind == b"I":
                 self.to_child += payload
-                c.typed = True
+                c.typed = self.on_page = True
             elif kind == b"A" and not c.attached:
                 c.attached = True
                 self.send(c, self.size_frame() + frame(b"H", bytes(self.recent)))
             elif kind == b"W":
                 try:
                     cols, rows = map(int, payload.split())
-                    c.want = (max(cols, 10), max(rows, 4)) if cols > 0 and rows > 0 else None
+                    c.want = (min(max(cols, 10), 1000), min(max(rows, 4), 500)) if cols > 0 and rows > 0 else None
+                    self.on_page = self.on_page or bool(c.want)
                 except ValueError:
                     pass
             elif kind == b"X":
@@ -242,6 +245,8 @@ class Relay:
                     data = b""
                 if data:
                     self.to_child += data
+                    if data[:1] != b"\x1b":   # typed; the rest are answers of the terminal, the mouse and the focus
+                        self.on_page = False
                 else:
                     return False  # Konsole closed the terminal
             if self.master in w and self.to_child:

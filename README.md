@@ -131,8 +131,11 @@ There are two kinds of tabs:
   agent is ended and resumed with the same conversation (its background tasks end, options such as `--model`
   are not repeated); an agent that works or asks something is left alone. The menu of a window does it for all tabs.
 
-The size in characters is always that of the Konsole window; the page scales the font. Konsole's own
-settings dialogs, profile editor and menus are not part of the page.
+The page does not depend on the size of the Konsole window. A live tab gets the size of the page that shows it
+(the smallest one when there are several), so in a smaller Konsole window it may look broken meanwhile; typing in
+Konsole itself or leaving the page gives the tab the size of the window again. In the other tabs the page breaks
+the text to its own width, but it has only as many lines as the Konsole window shows.
+Konsole's own settings dialogs, profile editor and menus are not part of the page.
 
 ## Tests
 
